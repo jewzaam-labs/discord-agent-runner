@@ -1,0 +1,113 @@
+// Per-user configuration (config.json) and the bearer token (token), both in the config folder.
+import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { assertOwnerOnly, ensureOwnerDir, isWin, restrictToOwner } from './platform.ts';
+
+export interface Config {
+  port: number;
+  bindAddress: string;
+  tlsCert?: string;
+  tlsKey?: string;
+  allowedRoots: string[];
+  quarantine: string[];
+  cap: number;
+  idleMinutes: number;
+  claudeCommand: string;
+  claudeArgsPrefix: string[];
+  claudeFlags: string[];
+  model: string;
+  sessionAccount?: string;
+}
+
+export const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
+
+export function defaultConfig(): Config {
+  return {
+    port: 8420,
+    bindAddress: '127.0.0.1',
+    allowedRoots: [path.join(os.homedir(), 'source')],
+    quarantine: [isWin ? 'C:\\quarantine' : path.join(os.homedir(), 'quarantine')],
+    cap: 2,
+    idleMinutes: 30,
+    claudeCommand: 'claude',
+    claudeArgsPrefix: [],
+    claudeFlags: [],
+    model: 'sonnet',
+  };
+}
+
+const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
+
+/** Merge user JSON over the defaults and validate it. Throws an Error with a message fit for the operator. */
+export function parseConfig(raw: unknown): Config {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+    throw new Error('config.json must be a JSON object');
+  const c: Config = { ...defaultConfig(), ...(raw as Record<string, unknown>) };
+  const bad = (k: string, what: string) => {
+    throw new Error(`config.json: "${k}" must be ${what}`);
+  };
+  if (!Number.isInteger(c.port) || c.port < 0 || c.port > 65535) bad('port', 'an integer 0-65535');
+  if (typeof c.bindAddress !== 'string' || !c.bindAddress) bad('bindAddress', 'a non-empty string');
+  if (!isStrings(c.allowedRoots) || !c.allowedRoots.every((r) => path.isAbsolute(r)))
+    bad('allowedRoots', 'an array of absolute paths');
+  if (!isStrings(c.quarantine)) bad('quarantine', 'an array of paths');
+  if (!Number.isInteger(c.cap) || c.cap < 1) bad('cap', 'an integer >= 1');
+  if (typeof c.idleMinutes !== 'number' || !(c.idleMinutes > 0)) bad('idleMinutes', 'a positive number');
+  if (typeof c.claudeCommand !== 'string' || !c.claudeCommand) bad('claudeCommand', 'a non-empty string');
+  if (!isStrings(c.claudeArgsPrefix)) bad('claudeArgsPrefix', 'an array of strings');
+  if (!isStrings(c.claudeFlags)) bad('claudeFlags', 'an array of strings');
+  if (typeof c.model !== 'string' || !/^[A-Za-z0-9._\[\]-]{1,64}$/.test(c.model)) bad('model', 'a model name');
+  for (const k of ['tlsCert', 'tlsKey', 'sessionAccount'] as const) {
+    if (c[k] !== undefined && (typeof c[k] !== 'string' || !c[k])) bad(k, 'a non-empty string');
+  }
+  if (!LOOPBACK.has(c.bindAddress) && !(c.tlsCert && c.tlsKey)) {
+    throw new Error(
+      `config.json: bindAddress ${c.bindAddress} is not loopback; set tlsCert and tlsKey or bind to 127.0.0.1`,
+    );
+  }
+  if (c.sessionAccount) {
+    throw new Error(
+      `config.json: sessionAccount "${c.sessionAccount}" is not implemented yet (sessions run as the runner's own account); remove it`,
+    );
+  }
+  return c;
+}
+
+/** Load config.json from the config folder; the first start writes the defaults. */
+export async function loadConfig(dir: string): Promise<Config> {
+  await ensureOwnerDir(dir);
+  const file = path.join(dir, 'config.json');
+  if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify(defaultConfig(), null, 2) + '\n');
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (e) {
+    throw new Error(`config.json is not valid JSON: ${(e as Error).message}`);
+  }
+  return parseConfig(raw);
+}
+
+/** Read the bearer token, creating it (32 CSPRNG bytes, base64url, owner-only) on the first start. Refuses broader access. */
+export async function loadToken(dir: string): Promise<string> {
+  await ensureOwnerDir(dir);
+  const file = path.join(dir, 'token');
+  if (!fs.existsSync(file)) {
+    fs.writeFileSync(file, randomBytes(32).toString('base64url') + '\n', { mode: 0o600, flag: 'wx' });
+    await restrictToOwner(file);
+  }
+  await assertOwnerOnly(file);
+  const token = fs.readFileSync(file, 'utf8').trim();
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token))
+    throw new Error(`${file} does not hold a valid token; delete it to generate a new one`);
+  return token;
+}
+
+const digest = (s: string) => createHash('sha256').update(s).digest();
+
+/** Constant-time check of an `Authorization: Bearer` header against the token. */
+export function checkBearer(header: string | undefined, token: string): boolean {
+  const m = /^Bearer (.+)$/.exec(header ?? '');
+  return !!m?.[1] && timingSafeEqual(digest(m[1]), digest(token));
+}

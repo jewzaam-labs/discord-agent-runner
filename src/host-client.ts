@@ -1,0 +1,188 @@
+// Runner side of the session host (host.ts): start a detached host, connect to a running one, verify its identity.
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isWin, processInfo } from './platform.ts';
+
+export interface HostRecord {
+  sessionId: string;
+  pid: number;
+  startTime: string | null;
+  owner: string | null;
+  pipe: string;
+}
+
+export interface Hello {
+  busy: boolean;
+  pid: number;
+  claudePid: number;
+  bg: string | null;
+}
+
+/** What a Session needs from its Claude Code process. Events: hello(Hello), out(string), err(string), close(code), info(). */
+export interface Proc extends EventEmitter {
+  host: HostRecord;
+  /** Resolves once the host's identity (start time, owner) is recorded in `host`. */
+  ready?: Promise<void>;
+  write(s: string): void;
+  kill(): void;
+  detach(): void;
+}
+
+const HOST_SCRIPT = fileURLToPath(new URL('./host.ts', import.meta.url));
+export const hostsDir = (state: string) => path.join(state, 'hosts');
+export const secretPath = (state: string, sessionId: string) => path.join(hostsDir(state), `${sessionId}.secret`);
+
+// Unique per host start: a restarted session must never reach the old host that is still dying.
+const endpoint = (state: string, sessionId: string) => {
+  const name = `${sessionId}-${Date.now().toString(36)}`;
+  return isWin
+    ? `\\\\.\\pipe\\dar-${name}`
+    : path.join(hostsDir(state), `${sessionId.slice(0, 8)}-${Date.now().toString(36)}.sock`);
+};
+
+class HostProc extends EventEmitter implements Proc {
+  host: HostRecord;
+  private sock: net.Socket | null = null;
+  private queue: string[] = [];
+  private closed = false;
+  private hello = false;
+  ready?: Promise<void>;
+  constructor(host: HostRecord, secret: string, retryMs: number) {
+    super();
+    this.host = host;
+    const t0 = Date.now();
+    const attempt = () => {
+      if (this.closed) return;
+      const s = net.connect(host.pipe);
+      s.setEncoding('utf8'); // streaming decoder
+      let buf = '';
+      let up = false;
+      s.on('connect', () => {
+        up = true;
+        this.sock = s;
+        s.write(JSON.stringify({ a: secret }) + '\n');
+        for (const q of this.queue.splice(0)) s.write(q);
+      });
+      s.on('data', (d: string) => {
+        buf += d;
+        let i: number;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const l = buf.slice(0, i);
+          buf = buf.slice(i + 1);
+          let f: { h?: Hello; o?: string; e?: string; x?: number };
+          try {
+            f = JSON.parse(l);
+          } catch {
+            continue;
+          }
+          if (f.h) {
+            this.hello = true;
+            this.emit('hello', f.h);
+          } else if (f.o != null) this.emit('out', f.o);
+          else if (f.e != null) this.emit('err', f.e);
+          else if (f.x != null) this.finish(f.x);
+        }
+      });
+      s.on('error', () => {});
+      s.on('close', () => {
+        if (this.closed) return;
+        if (this.hello || Date.now() - t0 > retryMs) return this.finish(-1);
+        setTimeout(attempt, up ? 200 : 100); // host still starting, or auth not yet accepted
+      });
+    };
+    attempt();
+  }
+  private send(f: object) {
+    const s = JSON.stringify(f) + '\n';
+    if (this.sock?.writable) this.sock.write(s);
+    else this.queue.push(s);
+  }
+  private finish(code: number) {
+    if (this.closed) return;
+    this.closed = true;
+    this.sock?.destroy();
+    this.emit('close', code);
+  }
+  write(s: string) {
+    this.send({ i: s });
+  }
+  kill() {
+    this.send({ k: 1 });
+  }
+  /** Drop the connection; claude keeps running under its host. */
+  detach() {
+    this.closed = true;
+    this.sock?.destroy();
+    this.removeAllListeners();
+  }
+}
+
+export interface StartOptions {
+  stateDir: string;
+  sessionId: string;
+  file: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  capBytes?: number;
+}
+
+/** Start a detached host that runs claude, and connect to it. */
+export function startHost(o: StartOptions): Proc {
+  const dir = hostsDir(o.stateDir);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const secret = randomBytes(32).toString('base64url');
+  fs.writeFileSync(secretPath(o.stateDir, o.sessionId), secret, { mode: 0o600 });
+  const pipe = endpoint(o.stateDir, o.sessionId);
+  const cfg = path.join(dir, `${o.sessionId}.cfg.json`);
+  const secretFile = secretPath(o.stateDir, o.sessionId);
+  fs.writeFileSync(
+    cfg,
+    JSON.stringify({
+      file: o.file,
+      args: o.args,
+      cwd: o.cwd,
+      pipe,
+      secretFile,
+      capBytes: o.capBytes ?? 50 * 1024 * 1024,
+    }),
+    { mode: 0o600 },
+  );
+  const child = spawn(process.execPath, [HOST_SCRIPT, cfg], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: o.env,
+  });
+  child.unref();
+  const host: HostRecord = { sessionId: o.sessionId, pid: child.pid ?? 0, startTime: null, owner: null, pipe };
+  const proc = new HostProc(host, secret, 10000);
+  child.on('error', () => proc.emit('close', -1));
+  proc.ready = processInfo(host.pid).then((i) => {
+    if (i) Object.assign(host, i);
+    proc.emit('info');
+  });
+  return proc;
+}
+
+/** Reattach to a host that survived a runner restart. Returns null when the host is not the process we started or is not ours. */
+export async function reattachHost(stateDir: string, host: HostRecord, me: string): Promise<Proc | null> {
+  const info = await processInfo(host.pid);
+  if (!info || !host.startTime || info.startTime !== host.startTime || info.owner !== me.toLowerCase()) return null;
+  let secret: string;
+  try {
+    secret = fs.readFileSync(secretPath(stateDir, host.sessionId), 'utf8').trim();
+  } catch {
+    return null;
+  }
+  return new HostProc(host, secret, 3000);
+}
+
+export function removeHostFiles(stateDir: string, sessionId: string): void {
+  fs.rmSync(secretPath(stateDir, sessionId), { force: true });
+}

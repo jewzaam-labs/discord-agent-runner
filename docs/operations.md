@@ -1,0 +1,64 @@
+# Operations
+
+Install, configure, run and debug the runner on the machine that hosts Claude Code and the source tree. The API is in [architecture/api.md](architecture/api.md).
+
+## Install
+
+1. Node.js 26 (`.nvmrc`) and the Claude Code CLI, logged in as the account that will run the runner.
+2. `make install` (`npm ci --ignore-scripts`). There is no build step: Node runs the TypeScript directly.
+
+## Folders
+
+| What                            | Windows                                | Linux                                                   |
+| ------------------------------- | -------------------------------------- | ------------------------------------------------------- |
+| Config (`config.json`, `token`) | `%APPDATA%\discord-agent-runner\`      | `$XDG_CONFIG_HOME` or `~/.config/discord-agent-runner/` |
+| State                           | `%LOCALAPPDATA%\discord-agent-runner\` | `~/.local/state/discord-agent-runner/`                  |
+
+`DISCORD_AGENT_RUNNER_CONFIG_DIR` and `DISCORD_AGENT_RUNNER_STATE_DIR` override them (tests, side-by-side instances). Both folders are created owner-only (Linux mode `700`; Windows ACL with inheritance removed and one grant for the current user) and checked on every start; a folder that is more open makes the runner refuse to start. Create them by starting the runner, not by hand.
+
+State folder contents: `sessions.json` (key to session map, host records, queued messages), `events.jsonl` (replay buffer), `runner.log` (JSON lines), `hosts/` (per-session secrets, Unix sockets), `prompts/` (appended system prompt per session).
+
+## Configure
+
+Start the runner once (`npm start`); it writes `config.json` with the defaults and a `token`. Stop it, edit `config.json` (keys in the README), start again. Typical settings:
+
+```json
+{
+  "allowedRoots": ["C:\\Users\\me\\source", "C:\\drop\\threads"],
+  "claudeCommand": "C:\\Users\\me\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\\claude.exe",
+  "claudeFlags": ["--dangerously-skip-permissions", "--strict-mcp-config"],
+  "cap": 3
+}
+```
+
+A non-loopback `bindAddress` needs `tlsCert` and `tlsKey` (PEM). `sessionAccount` is not implemented; the runner refuses to start with it set.
+
+## Token
+
+The hub reads `token` from the config folder, on the same machine. To rotate it: stop the runner, delete `token`, start the runner, restart the hub. Never copy the token into chat, logs or tickets.
+
+## Run
+
+- `npm start` (or `node src/main.ts`) in the repository. Output goes to stderr and `runner.log`.
+- `SIGINT` / `SIGTERM` stops the HTTP server and detaches. **Session hosts keep running**, so a runner restart loses no work; the next start reattaches and replays buffered output.
+- Under a service manager use `npm start` as the command and restart on failure. Do not kill the host processes (`node ... host.ts <cfg>`) unless a session is stuck: use `POST /v1/sessions/{key}/stop` instead.
+- Health: `curl http://127.0.0.1:8420/v1/health` returns `{"ok":true}`; with the token it adds `version`, `live`, `cap`.
+
+## Logs
+
+`runner.log` in the state folder, one JSON object per line: `logId` (increasing), `t`, `level`, `msg`, and `key`, `sessionId`, `seq` for session entries, plus `detail` (stderr and exit codes live here, never in events). A `session.error` event carries `logRef`: the `logId` of the entry. Find it with `grep '"logId":123,' runner.log` and read the neighbouring lines.
+
+## Troubleshooting
+
+| Symptom                                                      | Cause and fix                                                                                                                                                                                                                               |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `refusing to start: ... grants access to others`             | The config or state folder or `token` is open to other accounts. Remove the extra permissions (Linux `chmod 600 token`, `chmod 700 dir`; Windows remove other principals from the ACL) or delete the folder and let the runner recreate it. |
+| `bindAddress ... is not loopback; set tlsCert and tlsKey`    | Bind to `127.0.0.1` or configure TLS.                                                                                                                                                                                                       |
+| `allowed root does not exist` / `inside a quarantine folder` | Fix `allowedRoots` in `config.json`.                                                                                                                                                                                                        |
+| `sessionAccount ... not implemented yet`                     | Remove the key.                                                                                                                                                                                                                             |
+| `401`                                                        | Wrong or missing `Authorization: Bearer <token>`.                                                                                                                                                                                           |
+| `410` on `/v1/events`                                        | The hub's `since` is older than the replay buffer (or the state was reset). Re-read `GET /v1/sessions`, then stream without `since`.                                                                                                        |
+| `session.error` with `spawn_failed` / `resume_failed`        | Claude did not start: check `claudeCommand` and `claudeFlags`, then the `logRef` entry (stderr). `resume_failed` after the one automatic retry means the transcript is gone.                                                                |
+| `session.error` `crashed` right after a runner start         | The recorded host was not running, or was not the process the runner started (pid reuse, other owner). The session resumes by id on its next message.                                                                                       |
+| A session never leaves `pending`                             | All `cap` slots hold running turns. Raise `cap`, or stop a session.                                                                                                                                                                         |
+| Leftover `host.ts` or `claude` processes                     | After a crash a host may outlive its session map entry. Stop the process tree; hosts also exit one hour after their Claude process ends if nobody collects it.                                                                              |

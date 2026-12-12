@@ -1,0 +1,366 @@
+// The session state machine against a scripted Proc (no processes involved).
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { test } from 'node:test';
+import type { Proc } from '../src/host-client.ts';
+import { Session, type ErrorCode, type SessionDeps, type SessionRecord } from '../src/session.ts';
+
+class FakeProc extends EventEmitter implements Proc {
+  host = { sessionId: 's', pid: 1, startTime: '1', owner: 'me', pipe: 'p' };
+  writes: any[] = []; // eslint-disable-line @typescript-eslint/no-explicit-any
+  killed = false;
+  detached = false;
+  write(s: string) {
+    this.writes.push(JSON.parse(s));
+  }
+  kill() {
+    this.killed = true;
+  }
+  detach() {
+    this.detached = true;
+  }
+  out(o: object) {
+    this.emit('out', JSON.stringify(o) + '\n');
+  }
+}
+
+function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
+  const events: { type: string; [k: string]: unknown }[] = [];
+  const procs: FakeProc[] = [];
+  const launches: boolean[] = [];
+  const fails: { code: ErrorCode; detail: string }[] = [];
+  let settled = 0;
+  const deps: SessionDeps = {
+    emit: (_k, type, fields) => void events.push({ type, ...fields }),
+    launch: (_s, resume) => {
+      launches.push(resume);
+      const p = new FakeProc();
+      procs.push(p);
+      return p;
+    },
+    fail: (_s, code, detail) => void fails.push({ code, detail }),
+    checkFile: (p) =>
+      p.startsWith('/ok') ? { ok: true, path: p } : { ok: false, reason: 'outside the allowed roots' },
+    settled: () => void settled++,
+    save: () => {},
+    idleMs,
+  };
+  const rec: SessionRecord = {
+    key: 'k',
+    sessionId: 's',
+    model: 'sonnet',
+    cwd: '/w',
+    appendSystemPrompt: '',
+    started: false,
+    lastUserMessageAt: null,
+    lastActivityAt: null,
+    contextPercent: null,
+    queue: [],
+    host: null,
+    ...over,
+  };
+  const s = new Session(rec, deps);
+  const types = () => events.map((e) => e.type);
+  return { s, events, procs, launches, fails, types, settled: () => settled, proc: () => procs.at(-1)! };
+}
+
+const result = (o: object = {}) => ({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'done',
+  total_cost_usd: 0.5,
+  modelUsage: { m: { contextWindow: 1000 } },
+  usage: { input_tokens: 100 },
+  ...o,
+});
+const assistant = (text: string, usage = { input_tokens: 200 }) => ({
+  type: 'assistant',
+  message: { model: 'm', content: [{ type: 'text', text }], usage },
+});
+
+test('a message starts the process with --session-id; the result ends the turn with events in order', () => {
+  const t = setup();
+  assert.equal(t.s.state, 'stopped');
+  t.s.deliver('hello');
+  assert.deepEqual(t.launches, [false]);
+  assert.equal(t.s.state, 'running');
+  assert.equal(t.s.live, true);
+  assert.deepEqual(t.proc().writes[0], { type: 'user', message: { role: 'user', content: 'hello' } });
+  t.proc().out(assistant('thinking'));
+  t.proc().out(assistant('final words'));
+  t.proc().out(result({ result: 'final words' }));
+  assert.equal(t.s.state, 'stopped');
+  assert.equal(t.s.rec.started, true);
+  assert.equal(t.s.rec.contextPercent, 20);
+  const texts = t.events.filter((e) => e.type === 'assistant.text');
+  assert.deepEqual(
+    texts.map((e) => [e.text, e.final]),
+    [
+      ['thinking', false],
+      ['final words', true],
+    ],
+  );
+  const fin = t.events.find((e) => e.type === 'turn.finished')!;
+  assert.deepEqual([fin.result, fin.costUsd, fin.contextPercent], ['success', 0.5, 20]);
+  assert.ok(t.types().includes('message.accepted'));
+  assert.equal(t.types().filter((x) => x === 'session.updated').length >= 2, true);
+  // second turn on the live process: no new launch, cost is a delta
+  t.s.deliver('again');
+  t.proc().out(result({ total_cost_usd: 0.75 }));
+  assert.deepEqual(t.launches, [false]);
+  assert.equal(t.events.filter((e) => e.type === 'turn.finished').at(-1)?.costUsd, 0.25);
+});
+
+test('a started session is resumed by id; split lines and multi-byte text arrive intact', () => {
+  const t = setup({ started: true });
+  t.s.deliver('x');
+  assert.deepEqual(t.launches, [true]);
+  const line = JSON.stringify(result({ result: 'héllo €' })) + '\n';
+  t.proc().emit('out', line.slice(0, 20));
+  t.proc().emit('out', line.slice(20));
+  assert.equal(t.events.find((e) => e.type === 'assistant.text')?.text, 'héllo €');
+});
+
+test('[[file:]] lines become assistant.file or file.refused, never both, never the raw path in a refusal', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().out(result({ result: 'see\n[[file:/ok/a.png]]\n[[file:/etc/secret]]' }));
+  assert.equal(t.events.find((e) => e.type === 'assistant.text')?.text, 'see');
+  assert.deepEqual(t.events.find((e) => e.type === 'assistant.file')?.path, '/ok/a.png');
+  const refused = t.events.find((e) => e.type === 'file.refused')!;
+  assert.ok(!JSON.stringify(refused).includes('secret'));
+});
+
+test('a limit message emits limit.reached after the text', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().out(result({ result: "You've hit your 5-hour limit · resets 10:30pm (America/New_York)" }));
+  const types = t.types();
+  assert.ok(types.indexOf('assistant.text') < types.indexOf('limit.reached'));
+  assert.ok(types.indexOf('limit.reached') < types.indexOf('turn.finished'));
+  assert.match(String(t.events.find((e) => e.type === 'limit.reached')?.resetsAt), /^\d{4}-\d\d-\d\dT/);
+});
+
+test('an open question keeps the session running; answering clears it and writes the control response', () => {
+  const t = setup();
+  t.s.deliver('ask');
+  t.proc().out(assistant('?'));
+  t.proc().out({
+    type: 'control_request',
+    request_id: 'q1',
+    request: {
+      subtype: 'can_use_tool',
+      tool_name: 'AskUserQuestion',
+      input: { questions: [{ question: 'A or B?', header: 'h', options: [{ label: 'A' }] }] },
+    },
+  });
+  assert.equal(t.s.view().question?.requestId, 'q1');
+  assert.equal(t.s.state, 'running');
+  assert.equal(t.s.answer('nope', {}), false);
+  assert.equal(t.s.answer('q1', { 'A or B?': 'A' }), true);
+  assert.equal(t.s.view().question, null);
+  const resp = t.proc().writes.at(-1);
+  assert.deepEqual(resp.response.response.updatedInput.answers, { 'A or B?': 'A' });
+  assert.equal(resp.response.request_id, 'q1');
+  assert.deepEqual(
+    t.events.find((e) => e.type === 'question.cleared'),
+    { type: 'question.cleared', requestId: 'q1', answered: true },
+  );
+});
+
+test('other tool permission requests are allowed', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().out({
+    type: 'control_request',
+    request_id: 'p1',
+    request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } },
+  });
+  assert.deepEqual(t.proc().writes.at(-1).response.response, { behavior: 'allow', updatedInput: { command: 'ls' } });
+});
+
+test('interrupt: only during a turn; the aborted result is reported as interrupted and clears an open question', () => {
+  const t = setup();
+  assert.equal(t.s.interrupt(), false);
+  t.s.deliver('x');
+  t.proc().out({
+    type: 'control_request',
+    request_id: 'q1',
+    request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: 'Q' }] } },
+  });
+  assert.equal(t.s.interrupt(), true);
+  assert.equal(t.proc().writes.at(-1).request.subtype, 'interrupt');
+  t.proc().out(result({ subtype: 'error_during_execution', is_error: true, result: '', usage: {} }));
+  assert.equal(t.events.find((e) => e.type === 'turn.finished')?.result, 'interrupted');
+  assert.equal(t.events.find((e) => e.type === 'question.cleared')?.answered, false);
+  assert.equal(t.s.state, 'stopped');
+  assert.equal(t.s.live, true);
+  assert.equal(t.s.rec.started, false, 'an interrupted first turn is not known to be persisted');
+});
+
+test('background tasks keep the session running after the turn', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().out(result());
+  assert.equal(t.s.state, 'stopped');
+  t.proc().out({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ id: 1 }, { id: 2 }] });
+  assert.equal(t.s.state, 'running');
+  assert.equal(t.s.view().background, 2);
+  t.proc().out({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+  assert.equal(t.s.state, 'stopped');
+});
+
+test('queued messages make the session pending until it has a process', () => {
+  const t = setup();
+  t.s.enqueue('later');
+  assert.equal(t.s.state, 'pending');
+  assert.equal(t.s.view().queued, 1);
+  t.s.flushQueue();
+  assert.equal(t.s.state, 'running');
+  assert.equal(t.s.view().queued, 0);
+  t.s.enqueue('x');
+  t.s.stop();
+  assert.equal(t.s.view().queued, 0);
+});
+
+test('stop kills the process, withdraws question and turn, and the next message resumes', () => {
+  const t = setup({ started: true });
+  t.s.deliver('x');
+  t.proc().out({
+    type: 'control_request',
+    request_id: 'q1',
+    request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: 'Q' }] } },
+  });
+  const p = t.proc();
+  t.s.stop();
+  assert.ok(p.killed);
+  assert.equal(t.s.live, false);
+  assert.equal(t.s.state, 'stopped');
+  assert.deepEqual(
+    t.events
+      .filter((e) => ['question.cleared', 'turn.finished'].includes(e.type))
+      .map((e) => [e.type, e.answered ?? e.result]),
+    [
+      ['question.cleared', false],
+      ['turn.finished', 'interrupted'],
+    ],
+  );
+  p.emit('close', 1); // the late exit is ignored
+  assert.equal(t.fails.length, 0);
+  t.s.deliver('again');
+  assert.deepEqual(t.launches, [true, true]);
+});
+
+test('start error: retried ONCE with the other flag, pending messages are re-sent', () => {
+  const t = setup();
+  t.s.deliver('hello');
+  t.proc().emit('err', 'Error: Session ID s is already in use.\n');
+  t.proc().emit('close', 1);
+  assert.deepEqual(t.launches, [false, true]);
+  assert.equal(t.proc().writes[0].message.content, 'hello');
+  assert.equal(t.s.state, 'running');
+  assert.equal(t.fails.length, 0);
+  t.proc().emit('err', 'No conversation found with session ID: s');
+  t.proc().emit('close', 1);
+  assert.deepEqual(t.launches, [false, true], 'no second retry');
+  assert.deepEqual(
+    t.fails.map((f) => f.code),
+    ['resume_failed'],
+  );
+  assert.match(t.fails[0]!.detail, /No conversation found/);
+  assert.equal(t.s.live, false);
+  assert.equal(t.s.state, 'stopped');
+  assert.equal(t.events.find((e) => e.type === 'turn.finished')?.result, 'interrupted');
+});
+
+test('a failure before any output with --session-id is spawn_failed; a crash mid-turn is crashed; an idle exit is exited', () => {
+  const a = setup();
+  a.s.deliver('x');
+  a.proc().emit('err', 'boom');
+  a.proc().emit('close', 1);
+  assert.equal(a.fails[0]?.code, 'spawn_failed');
+
+  const b = setup({ started: true });
+  b.s.deliver('x');
+  b.proc().out(assistant('partial'));
+  b.proc().emit('close', 3);
+  assert.equal(b.fails[0]?.code, 'crashed');
+  assert.equal(b.s.live, false);
+
+  const c = setup();
+  c.s.deliver('x');
+  c.proc().out(result());
+  c.proc().emit('close', 0);
+  assert.equal(c.fails[0]?.code, 'exited');
+});
+
+test('the Windows DLL-init start failure is retried once with the same flag', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().emit('close', 3221225794);
+  assert.deepEqual(t.launches, [false, false]);
+});
+
+test('idle exit: no turn or background work for the idle time drops the process', async () => {
+  const t = setup({}, 30);
+  t.s.deliver('x');
+  t.proc().out(result());
+  assert.equal(t.s.live, true);
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(t.s.live, false);
+  assert.ok(t.proc().killed);
+  assert.equal(t.fails.length, 0);
+  assert.ok(t.settled() > 0);
+});
+
+test('restart (model or cwd change): a live session is relaunched with --resume, a never-started one is just dropped', () => {
+  const t = setup({ started: true });
+  t.s.restart();
+  assert.deepEqual(t.launches, [], 'not live: nothing to restart');
+  t.s.deliver('x');
+  t.proc().out(result());
+  const p = t.proc();
+  t.s.restart();
+  assert.ok(p.killed);
+  assert.deepEqual(t.launches, [true, true]);
+  assert.equal(t.s.live, true);
+
+  const u = setup();
+  u.s.deliver('x');
+  u.s.restart();
+  assert.equal(u.s.live, false);
+});
+
+test('attach: a busy host means a turn is running; a replayed result finishes it', () => {
+  const t = setup();
+  const p = new FakeProc();
+  t.s.attach(p);
+  p.emit('hello', {
+    busy: true,
+    pid: 9,
+    claudePid: 10,
+    bg: JSON.stringify({ type: 'system', subtype: 'background_tasks_changed', tasks: [{}] }),
+  });
+  assert.equal(t.s.state, 'running');
+  assert.equal(t.s.view().background, 1);
+  p.out({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+  p.out(result());
+  assert.equal(t.s.state, 'stopped');
+  t.s.detach();
+  assert.ok(p.detached);
+  assert.equal(t.s.live, false);
+});
+
+test('evict drops an idle process quietly', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().out(result());
+  const n = t.events.length;
+  t.s.evict();
+  assert.equal(t.s.live, false);
+  assert.deepEqual(
+    t.events.slice(n).map((e) => e.type),
+    ['session.updated'],
+  );
+});
