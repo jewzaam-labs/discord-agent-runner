@@ -1,4 +1,5 @@
 # Gate: a ready PR needs the automated review (jewzaam-reviews) at its head commit and no unresolved critical or important review thread.
+# GitHub has no workflow event for resolving a review thread, so re-run this check after resolving one.
 # Standard: build/automated-review.md. Require the check "automated-review" in branch protection or a ruleset.
 name: automated-review
 
@@ -7,8 +8,6 @@ on:
     types: [opened, reopened, synchronize, ready_for_review]
   pull_request_review:
     types: [submitted, dismissed]
-  pull_request_review_thread:
-    types: [resolved, unresolved]
 
 permissions:
   contents: read
