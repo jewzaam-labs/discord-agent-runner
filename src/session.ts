@@ -1,0 +1,427 @@
+// One Claude Code session: the running/pending/stopped state machine over a Proc (a session host connection).
+import { randomUUID } from 'node:crypto';
+import {
+  DLL_INIT,
+  LIMIT_RE,
+  parseReset,
+  LineSplitter,
+  MAX_FILES,
+  allowResponse,
+  answerResponse,
+  contextPercent,
+  extractFiles,
+  interruptRequest,
+  parseLine,
+  startErrorFor,
+  toQuestion,
+  userMessage,
+  type Msg,
+  type Question,
+} from './claude.ts';
+import type { Hello, HostRecord, Proc } from './host-client.ts';
+
+export type SessionState = 'running' | 'pending' | 'stopped';
+
+export interface SessionView {
+  key: string;
+  sessionId: string;
+  state: SessionState;
+  question: Question | null;
+  model: string;
+  cwd: string;
+  live: boolean;
+  background: number;
+  lastUserMessageAt: string | null;
+  lastActivityAt: string | null;
+  contextPercent: number | null;
+  queued: number;
+}
+
+export interface QueuedMessage {
+  text: string;
+}
+
+/** Everything persisted about a session (sessions.json). */
+export interface SessionRecord {
+  key: string;
+  sessionId: string;
+  model: string;
+  cwd: string;
+  appendSystemPrompt: string;
+  started: boolean;
+  lastUserMessageAt: string | null;
+  lastActivityAt: string | null;
+  contextPercent: number | null;
+  queue: QueuedMessage[];
+  host: HostRecord | null;
+}
+
+export type ErrorCode = 'spawn_failed' | 'resume_failed' | 'exited' | 'crashed';
+
+export interface SessionDeps {
+  emit(key: string, type: string, fields?: Record<string, unknown>): void;
+  /** Launch claude under a new host. */
+  launch(s: Session, resume: boolean): Proc;
+  /** Record a failure in the local log and emit session.error with its logRef. */
+  fail(s: Session, code: ErrorCode, detail: string): void;
+  /** Resolve a requested file path: the canonical path, or a refusal reason. */
+  checkFile(p: string): { ok: true; path: string } | { ok: false; reason: string };
+  /** A slot may have become free or evictable. */
+  settled(): void;
+  save(): void;
+  idleMs: number;
+}
+
+const tail = (s: string, n: number) => s.slice(-n);
+
+export class Session {
+  rec: SessionRecord;
+  deps: SessionDeps;
+  proc: Proc | null = null;
+  turn = false; // a turn is in progress
+  bg = 0;
+  asks = new Map<string, Msg>(); // open AskUserQuestion inputs by request id
+  question: Question | null = null;
+  lastActivityAt: string | null;
+  private sig = '';
+  private idleTimer: NodeJS.Timeout | undefined;
+  private lines = new LineSplitter();
+  private pending: string[] = []; // user texts sent to this process with no result yet
+  private resuming = false;
+  private sawOutput = false;
+  private retried = false;
+  private interrupting = false;
+  private stderr = '';
+  private lastUsage: Msg | null = null;
+  private lastModel: string | null = null;
+  private held: string | null = null; // latest assistant text of the turn, not yet known to be the final one
+  private procCost = 0;
+
+  constructor(rec: SessionRecord, deps: SessionDeps) {
+    this.rec = rec;
+    this.deps = deps;
+    this.lastActivityAt = rec.lastActivityAt;
+    this.sig = this.signature();
+  }
+
+  get key() {
+    return this.rec.key;
+  }
+  get live() {
+    return this.proc !== null;
+  }
+  get state(): SessionState {
+    if (this.turn || this.bg > 0 || this.question) return 'running';
+    return this.rec.queue.length && !this.live ? 'pending' : 'stopped';
+  }
+
+  view(): SessionView {
+    const r = this.rec;
+    return {
+      key: r.key,
+      sessionId: r.sessionId,
+      state: this.state,
+      question: this.question,
+      model: r.model,
+      cwd: r.cwd,
+      live: this.live,
+      background: this.bg,
+      lastUserMessageAt: r.lastUserMessageAt,
+      lastActivityAt: this.lastActivityAt,
+      contextPercent: r.contextPercent,
+      queued: r.queue.length,
+    };
+  }
+
+  private signature(): string {
+    return JSON.stringify({ ...this.view(), lastActivityAt: null });
+  }
+
+  /** Emit session.updated and persist when anything the API exposes (or the host record) changed. */
+  touch(): void {
+    const sig = this.signature();
+    if (sig === this.sig) return;
+    this.sig = sig;
+    this.rec.lastActivityAt = this.lastActivityAt;
+    this.deps.save();
+    this.deps.emit(this.key, 'session.updated', { session: this.view() });
+  }
+
+  private activity() {
+    this.lastActivityAt = new Date().toISOString();
+  }
+
+  // ---- commands
+
+  /** Queue a message for a slot (cap reached). */
+  enqueue(text: string): void {
+    this.rec.queue.push({ text });
+    this.touch();
+  }
+
+  /** Deliver a user message, starting or resuming the process if needed. Mid-turn sends are folded into the running turn. */
+  deliver(text: string): void {
+    if (!this.proc) {
+      this.retried = false;
+      this.launch(this.rec.started);
+    }
+    clearTimeout(this.idleTimer);
+    this.turn = true;
+    this.activity();
+    this.pending.push(text);
+    this.write(userMessage(text));
+    this.deps.emit(this.key, 'message.accepted', { messageId: randomUUID() });
+    this.touch();
+  }
+
+  /** Start the process for queued messages once a slot is free. */
+  flushQueue(): void {
+    for (const m of this.rec.queue.splice(0)) this.deliver(m.text);
+  }
+
+  interrupt(): boolean {
+    if (!this.turn) return false;
+    this.interrupting = true;
+    this.write(interruptRequest(randomUUID()));
+    return true;
+  }
+
+  answer(requestId: string, answers: Record<string, string>): boolean {
+    const input = this.asks.get(requestId);
+    if (!input || this.question?.requestId !== requestId) return false;
+    this.asks.delete(requestId);
+    this.question = null;
+    this.write(answerResponse(requestId, input.questions, answers));
+    this.deps.emit(this.key, 'question.cleared', { requestId, answered: true });
+    this.touch();
+    return true;
+  }
+
+  /** End the process; the next message resumes the session. */
+  stop(): void {
+    this.rec.queue = [];
+    this.teardown(true);
+    this.touch();
+    this.deps.settled();
+  }
+
+  /** Drop an idle process to free a slot (cap) without any event besides the state change. */
+  evict(): void {
+    this.teardown(false);
+    this.touch();
+  }
+
+  /** Model or cwd changed: restart a live session with --resume. */
+  restart(): void {
+    if (!this.proc) return;
+    this.teardown(true);
+    if (this.rec.started) this.launch(true);
+    this.touch();
+  }
+
+  /** The runner is exiting: leave the process running under its host. */
+  detach(): void {
+    clearTimeout(this.idleTimer);
+    const p = this.proc;
+    this.proc = null;
+    p?.detach();
+  }
+
+  /** Connect to a host that survived a runner restart. */
+  attach(proc: Proc): void {
+    this.rec.started = true;
+    this.retried = true;
+    this.resuming = true;
+    this.wire(proc);
+    proc.on('hello', (h: Hello) => {
+      if (this.proc !== proc) return;
+      this.turn = h.busy;
+      if (h.bg) this.line(h.bg);
+      if (!h.busy) this.armIdle();
+      this.touch();
+    });
+  }
+
+  // ---- internals
+
+  private write(s: string) {
+    this.proc?.write(s);
+  }
+
+  private teardown(clearTurn: boolean) {
+    clearTimeout(this.idleTimer);
+    const p = this.proc;
+    this.proc = null; // first: the late close event is ignored
+    if (clearTurn) {
+      if (this.question)
+        this.deps.emit(this.key, 'question.cleared', { requestId: this.question.requestId, answered: false });
+      if (this.turn) this.deps.emit(this.key, 'turn.finished', { result: 'interrupted' });
+    }
+    this.question = null;
+    this.asks.clear();
+    this.turn = false;
+    this.bg = 0;
+    this.interrupting = false;
+    this.pending = [];
+    this.held = null;
+    this.rec.host = null;
+    p?.kill();
+  }
+
+  // resume=false: --session-id; true: --resume. We cannot always know which holds (a first turn that died may or may not have been
+  // persisted), so closed() retries ONCE with the other flag on the matching start error.
+  private launch(resume: boolean) {
+    this.resuming = resume;
+    this.sawOutput = false;
+    this.wire(this.deps.launch(this, resume));
+  }
+
+  private wire(proc: Proc) {
+    this.proc = proc;
+    this.rec.host = proc.host;
+    this.stderr = '';
+    this.bg = 0;
+    this.procCost = 0;
+    this.lines = new LineSplitter();
+    proc.on('out', (d: string) => {
+      if (this.proc !== proc) return;
+      this.sawOutput = true;
+      for (const l of this.lines.push(d)) this.line(l);
+    });
+    proc.on('err', (d: string) => {
+      if (this.proc === proc) this.stderr = tail(this.stderr + d, 4000);
+    });
+    proc.on('info', () => this.proc === proc && this.deps.save());
+    proc.on('close', (code: number) => this.closed(proc, `exit code ${code}`));
+  }
+
+  private closed(proc: Proc, why: string) {
+    if (this.proc !== proc) return; // we stopped it ourselves
+    const wasTurn = this.turn;
+    const dllInit = DLL_INIT.test(why);
+    if (wasTurn && !this.sawOutput && !this.retried && (dllInit || startErrorFor(this.resuming).test(this.stderr))) {
+      this.retried = true;
+      const msgs = this.pending;
+      this.proc = null;
+      this.pending = [];
+      this.launch(dllInit ? this.resuming : !this.resuming);
+      for (const t of msgs) {
+        this.pending.push(t);
+        this.write(userMessage(t));
+      }
+      return;
+    }
+    const startPhase = !this.sawOutput;
+    const code = startPhase ? (this.resuming ? 'resume_failed' : 'spawn_failed') : wasTurn ? 'crashed' : 'exited';
+    const detail = `${why}${this.stderr ? `: ${this.stderr}` : ''}`;
+    this.teardown(true); // emits question.cleared / turn.finished(interrupted) for a turn that never finished
+    this.deps.fail(this, code, detail);
+    this.touch();
+    this.deps.settled();
+  }
+
+  private line(l: string) {
+    const e = parseLine(l);
+    if (!e) return;
+    this.activity();
+    const top = !e.parent_tool_use_id;
+    if (e.type === 'assistant' && top) {
+      if (e.message?.usage) {
+        this.lastUsage = e.message.usage; // sub-agent calls have their own window
+        this.lastModel = e.message.model ?? null;
+      }
+      for (const b of Array.isArray(e.message?.content) ? e.message.content : []) {
+        if (b?.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+          if (this.held !== null) this.deps.emit(this.key, 'assistant.text', { text: this.held, final: false });
+          this.held = b.text;
+        }
+      }
+    } else if (e.type === 'system' && e.subtype === 'background_tasks_changed') {
+      this.bg = Array.isArray(e.tasks) ? e.tasks.length : 0; // background Bash/sub-agents outlive the turn
+      if (!this.bg) this.armIdle();
+      this.touch();
+      if (!this.bg) this.deps.settled();
+    } else if (e.type === 'result') {
+      this.result(e);
+    } else if (e.type === 'control_request' && e.request?.subtype === 'can_use_tool') {
+      this.permission(e);
+    }
+  }
+
+  private permission(e: Msg) {
+    const id = String(e.request_id);
+    const req = e.request;
+    const q = req.tool_name === 'AskUserQuestion' ? toQuestion(id, req.input) : null;
+    if (q) {
+      this.asks.set(id, req.input);
+      this.question = q;
+      this.deps.emit(this.key, 'question.asked', { question: q });
+      this.touch();
+    } else {
+      // The API has no approval channel: other tool requests are allowed; the deployment limits tools with the configured launch flags.
+      this.write(allowResponse(id, req.input));
+    }
+  }
+
+  private result(e: Msg) {
+    const interrupted = this.interrupting && e.subtype === 'error_during_execution';
+    const isError = !interrupted && (!!e.is_error || e.subtype !== 'success');
+    this.interrupting = false;
+    this.pending = [];
+    const mus: Msg = e.modelUsage ?? {};
+    const name = this.lastModel && mus[this.lastModel] ? this.lastModel : Object.keys(mus)[0];
+    // Interrupt results carry zeroed usage: keep the old value.
+    const pct = contextPercent(this.lastUsage ?? e.usage, name ? mus[name]?.contextWindow : undefined);
+    if (pct !== null) this.rec.contextPercent = pct;
+    this.lastUsage = this.lastModel = null;
+    const total = typeof e.total_cost_usd === 'number' ? e.total_cost_usd : 0; // cumulative per process
+    const costUsd = Math.max(0, total - this.procCost);
+    this.procCost = total;
+
+    const text = interrupted ? '' : typeof e.result === 'string' && e.result.trim() ? e.result : (this.held ?? '');
+    this.held = null;
+    if (this.question)
+      this.deps.emit(this.key, 'question.cleared', { requestId: this.question.requestId, answered: false });
+    this.question = null;
+    this.asks.clear();
+    if (!isError && !interrupted) this.rec.started = true; // only a finished turn is certainly persisted
+    this.turn = false;
+
+    if (!isError && !interrupted && text) {
+      const { text: body, requested } = extractFiles(text);
+      if (body) this.deps.emit(this.key, 'assistant.text', { text: body, final: true });
+      for (const p of requested.slice(0, MAX_FILES)) {
+        const c = this.deps.checkFile(p);
+        if (c.ok) this.deps.emit(this.key, 'assistant.file', { path: c.path });
+        else this.deps.emit(this.key, 'file.refused', { reason: c.reason });
+      }
+      if (requested.length > MAX_FILES)
+        this.deps.emit(this.key, 'file.refused', { reason: `more than ${MAX_FILES} files` });
+    }
+    const limitText = typeof e.result === 'string' ? e.result : '';
+    if (LIMIT_RE.test(limitText)) {
+      const at = parseReset(limitText);
+      this.deps.emit(this.key, 'limit.reached', at ? { resetsAt: at.toISOString() } : {});
+    }
+    this.deps.emit(this.key, 'turn.finished', {
+      result: interrupted ? 'interrupted' : isError ? 'error' : 'success',
+      costUsd,
+      ...(this.rec.contextPercent !== null ? { contextPercent: this.rec.contextPercent } : {}),
+    });
+    this.armIdle();
+    this.touch();
+    this.deps.settled();
+  }
+
+  private armIdle() {
+    clearTimeout(this.idleTimer);
+    if (!this.proc || this.turn || this.bg || this.question) return;
+    this.idleTimer = setTimeout(() => {
+      if (this.state === 'running') return;
+      this.teardown(false);
+      this.touch();
+      this.deps.settled();
+    }, this.deps.idleMs);
+    this.idleTimer.unref();
+  }
+}

@@ -7,15 +7,64 @@ Runs Claude Code agent sessions for [discord-agent-hub](https://github.com/jewza
 
 ## Overview
 
-Early baseline. What exists today: session id and session key helpers. The API the hub uses is defined in a separate change.
+One HTTP service per machine. The hub talks to it with the API in [docs/architecture/api.md](docs/architecture/api.md) (the v1 contract); the runner starts `claude -p` sessions, keeps them alive across its own restarts, and turns their output into a numbered event stream.
+
+- **Sessions outlive the runner.** Each session runs under a detached host process (`src/host.ts`) that owns the Claude Code child, buffers its output (50 MB) while the runner is away and listens on a named pipe (Windows) or a Unix socket in an owner-only folder (Linux). On start the runner reattaches, after checking that the host is the process it started (pid, start time, owner), and replays what happened meanwhile.
+- **Events are the source of truth.** Every state change and output gets a sequence number, is kept in a replay buffer (at least 10,000 events or 24 h, 7 days at most, survives restarts) and is streamed over SSE with `GET /v1/events?since=<seq>`.
+- **Cap and queue.** At most `cap` Claude processes are live (default 2); further messages wait as `pending` in arrival order. A live session that is idle (no turn, no background work, no open question) is dropped to make room; it resumes by id on its next message.
 
 ## Installation
 
-Requires Node.js 26 (see `.nvmrc`).
+Requires Node.js 26 (see `.nvmrc`) and the Claude Code CLI.
 
 ```bash
 make install    # npm ci --ignore-scripts
 ```
+
+## Usage
+
+```bash
+npm start             # or: node src/main.ts
+```
+
+The first start creates the per-user config folder, `config.json` with defaults and the bearer `token`, then listens on `http://127.0.0.1:8420`. Install, configuration, logs and troubleshooting: [docs/operations.md](docs/operations.md).
+
+```bash
+TOKEN=$(cat ~/.config/discord-agent-runner/token)        # Windows: %APPDATA%\discord-agent-runner\token
+curl -s http://127.0.0.1:8420/v1/health                  # {"ok":true}
+curl -s -H "Authorization: Bearer $TOKEN" -X PUT -d '{"model":"sonnet","cwd":"/home/me/source"}' http://127.0.0.1:8420/v1/sessions/demo
+curl -s -H "Authorization: Bearer $TOKEN" -X POST -d '{"text":"hello"}' http://127.0.0.1:8420/v1/sessions/demo/messages
+curl -N -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8420/v1/events?since=0"
+```
+
+## Configuration
+
+`config.json` in the config folder (Windows `%APPDATA%\discord-agent-runner\`, Linux `$XDG_CONFIG_HOME` or `~/.config/discord-agent-runner/`); missing keys take the default.
+
+| Key                 | Default                          | Meaning                                                                                                                      |
+| ------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `port`              | `8420`                           | TCP port (`0` picks a free one).                                                                                             |
+| `bindAddress`       | `127.0.0.1`                      | Anything else needs `tlsCert` and `tlsKey`, otherwise the runner refuses to start.                                           |
+| `tlsCert`, `tlsKey` | none                             | PEM files; serve HTTPS.                                                                                                      |
+| `allowedRoots`      | `[~/source]`                     | Folders sessions may work in and files may be sent from. Must exist.                                                         |
+| `quarantine`        | `C:\quarantine` / `~/quarantine` | Never reachable, even inside a root; a root inside one is refused.                                                           |
+| `cap`               | `2`                              | Live Claude processes.                                                                                                       |
+| `idleMinutes`       | `30`                             | Idle process exit.                                                                                                           |
+| `claudeCommand`     | `claude`                         | Executable (a real executable: on Windows give the path to `claude.exe`).                                                    |
+| `claudeArgsPrefix`  | `[]`                             | Arguments before the Claude flags (for a wrapper such as `node fake-claude.ts`).                                             |
+| `claudeFlags`       | `[]`                             | Extra launch flags (permission mode, `--strict-mcp-config`, ...).                                                            |
+| `model`             | `sonnet`                         | Used when `PUT` has no model.                                                                                                |
+| `sessionAccount`    | none                             | Reserved for running sessions under a separate OS account. **Not implemented**: setting it makes the runner refuse to start. |
+
+## Security model
+
+- **Token.** 32 CSPRNG bytes, base64url, created on first start in `token` (Linux mode `600`; Windows: inheritance removed, one grant for the current user). The runner refuses to start if the file, the config folder or the state folder is accessible to anyone else. Compared in constant time; never in URLs, logs or events. Only `GET /v1/health` works without it and then returns nothing but `ok`.
+- **Transport.** Loopback by default; any other bind address requires TLS.
+- **Paths.** `cwd`, attachments and files a session asks to send are resolved with `realpath` (symlinks followed) and must be inside an allowed root and outside quarantine. A requested file outside the roots is not sent: `file.refused` carries a reason, never the path.
+- **Events never carry raw stderr.** Failures are `session.error` with a `code` and a `logRef`; the detail is in `runner.log` in the state folder (JSON lines, monotonic `logId`, `key`, `sessionId`, `seq`).
+- **Session hosts.** The host demands a per-session 32-byte secret (owner-only file) as the first frame of every connection. On Linux the socket lives in a mode `700` folder. On Windows Node cannot set a pipe ACL, so the pipe relies on the secret and an unguessable name; this is a known deviation from the API document.
+- **Tool permissions.** The API has no approval channel, so tool permission requests other than `AskUserQuestion` are allowed; restrict what sessions may do with `claudeFlags`.
+- **Not done:** a separate OS account for sessions (`sessionAccount`, see above). Sessions run as the runner's account.
 
 ## Development
 
@@ -23,6 +72,7 @@ make install    # npm ci --ignore-scripts
 make help       # list targets
 make check      # format check, type check, unit tests with 80% line coverage
 make format     # rewrite sources with prettier
+npm test        # unit and end-to-end tests (the fake Claude in testkit/, never the real one)
 ```
 
-Node runs the TypeScript sources directly (type stripping), so there is no build step; `tsc` only type-checks. Sources may use only erasable TypeScript syntax (no enums or namespaces).
+Node runs the TypeScript sources directly (type stripping), so there is no build step; `tsc` only type-checks. Sources may use only erasable TypeScript syntax (no enums or namespaces). Test helpers and the fake Claude live in `testkit/`, not under `test/`.

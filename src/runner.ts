@@ -1,0 +1,95 @@
+// Assembles the runner: config, token, state folder, event store, manager, HTTP server.
+import fs from 'node:fs';
+import type http from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { loadConfig, loadToken, type Config } from './config.ts';
+import { Logger } from './log.ts';
+import { Manager } from './manager.ts';
+import { PathPolicy } from './paths.ts';
+import { configDir, ensureOwnerDir, processInfo, stateDir } from './platform.ts';
+import { createRunnerServer } from './server.ts';
+import { EventStore } from './store.ts';
+
+export interface Runner {
+  config: Config;
+  token: string;
+  manager: Manager;
+  store: EventStore;
+  logger: Logger;
+  server: http.Server;
+  port: number;
+  /** Stop serving and detach from the hosts; every Claude Code session keeps running. */
+  shutdown(): Promise<void>;
+}
+
+export interface RunnerOptions {
+  configDir?: string;
+  stateDir?: string;
+  claudeHome?: string;
+  quiet?: boolean;
+}
+
+const version = (): string => {
+  try {
+    return (
+      JSON.parse(fs.readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')) as {
+        version: string;
+      }
+    ).version;
+  } catch {
+    return '0.0.0';
+  }
+};
+
+export async function startRunner(opts: RunnerOptions = {}): Promise<Runner> {
+  const cdir = opts.configDir ?? configDir();
+  const sdir = opts.stateDir ?? stateDir();
+  const config = await loadConfig(cdir);
+  const token = await loadToken(cdir);
+  await ensureOwnerDir(sdir);
+  const policy = new PathPolicy(config.allowedRoots, config.quarantine);
+  const logger = new Logger(sdir, opts.quiet);
+  const store = new EventStore(sdir);
+  const me = await processInfo(process.pid);
+  if (!me) throw new Error('cannot determine the identity of the runner process');
+  const manager = new Manager({
+    config,
+    policy,
+    store,
+    logger,
+    stateDir: sdir,
+    owner: me.owner,
+    claudeHome: opts.claudeHome,
+  });
+  await manager.reattachAll();
+
+  const server = createRunnerServer({ config, manager, store, token, version: version() });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(config.port, config.bindAddress, resolve);
+  });
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : config.port;
+  const prune = setInterval(() => store.prune(), 3600 * 1000);
+  prune.unref();
+  logger.write('info', 'runner started', { bind: config.bindAddress, port, tls: !!config.tlsCert });
+
+  return {
+    config,
+    token,
+    manager,
+    store,
+    logger,
+    server,
+    port,
+    async shutdown() {
+      clearInterval(prune);
+      await manager.shutdown();
+      server.closeStreams();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    },
+  };
+}

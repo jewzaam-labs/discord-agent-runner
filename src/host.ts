@@ -1,0 +1,145 @@
+// Session host: a detached process that owns ONE Claude Code child so the runner can restart without killing it.
+// Usage: node host.ts <cfg.json>   cfg: { file, args, cwd, pipe, secretFile, capBytes }
+// The runner talks to us over a named pipe (Windows) or Unix socket in an owner-only folder (Linux), newline-delimited JSON:
+//   runner -> host: {a:secret} first frame, mandatory | {i:str} write to claude stdin | {k:1} kill claude and exit
+//   host -> runner: {h:{busy,pid,claudePid,bg}} hello | {o:str} claude stdout | {e:str} claude stderr | {x:code} claude exited
+// While no runner is connected, output is buffered (capped, oldest dropped) and replayed on the next connect.
+import { spawn } from 'node:child_process';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import { isWin, killTree } from './platform.ts';
+
+const GRACE_MS = 60 * 60 * 1000; // claude gone and nobody collected the exit: leave after this
+const AUTH_MS = 5000;
+const digest = (s: string) => createHash('sha256').update(s).digest();
+
+interface HostConfig {
+  file: string;
+  args: string[];
+  cwd: string;
+  pipe: string;
+  secretFile: string;
+  capBytes: number;
+}
+
+function main(): void {
+  const cfgFile = process.argv[2] ?? '';
+  const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) as HostConfig;
+  fs.rmSync(cfgFile, { force: true });
+  const secret = fs.readFileSync(cfg.secretFile, 'utf8').trim();
+
+  const claude = spawn(cfg.file, cfg.args, {
+    cwd: cfg.cwd,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    detached: !isWin,
+  });
+  let client: net.Socket | null = null;
+  let buffered: string[] = [];
+  let size = 0;
+  let busy = false;
+  let lastBg: string | null = null;
+  let exited: number | null = null;
+  let tail = '';
+
+  const bye = () => {
+    if (!isWin) fs.rmSync(cfg.pipe, { force: true });
+    process.exit(0);
+  };
+  const emit = (f: object) => {
+    const s = JSON.stringify(f);
+    if (client && !client.destroyed) return void client.write(s + '\n');
+    buffered.push(s);
+    size += s.length;
+    while (size > cfg.capBytes && buffered.length > 1) size -= buffered.shift()!.length;
+  };
+
+  // Track busy (a user message was sent and no result came yet) and the last background_tasks_changed, for the hello frame.
+  const scan = (d: string) => {
+    tail += d;
+    let i: number;
+    while ((i = tail.indexOf('\n')) >= 0) {
+      const l = tail.slice(0, i);
+      tail = tail.slice(i + 1);
+      if (l.includes('"background_tasks_changed"')) lastBg = l;
+      else if (l.includes('"type":"result"')) {
+        try {
+          if ((JSON.parse(l) as { type?: string }).type === 'result') busy = false;
+        } catch {
+          /* foreign line */
+        }
+      }
+    }
+  };
+
+  claude.stdout.setEncoding('utf8'); // StringDecoder: multi-byte characters can straddle pipe chunks
+  claude.stderr.setEncoding('utf8');
+  claude.stdout.on('data', (d: string) => {
+    scan(d);
+    emit({ o: d });
+  });
+  claude.stderr.on('data', (d: string) => emit({ e: d }));
+  claude.stdin.on('error', () => {});
+  claude.on('error', (e) => {
+    exited = -1;
+    emit({ e: String(e.message) });
+    emit({ x: -1 });
+    setTimeout(bye, GRACE_MS).unref();
+  });
+  claude.on('close', (code) => {
+    exited = code ?? -1;
+    emit({ x: exited });
+    setTimeout(bye, client ? 2000 : GRACE_MS).unref();
+  });
+
+  const server = net.createServer((c) => {
+    let authed = false;
+    let buf = '';
+    c.setEncoding('utf8');
+    const deadline = setTimeout(() => !authed && c.destroy(), AUTH_MS);
+    c.on('error', () => {});
+    c.on('close', () => {
+      clearTimeout(deadline);
+      if (client === c) client = null;
+    });
+    c.on('data', (d: string) => {
+      buf += d;
+      let i: number;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const l = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        let f: { a?: string; i?: string; k?: number };
+        try {
+          f = JSON.parse(l);
+        } catch {
+          continue;
+        }
+        if (!authed) {
+          if (typeof f.a !== 'string' || !timingSafeEqual(digest(f.a), digest(secret))) return void c.destroy();
+          authed = true;
+          clearTimeout(deadline);
+          if (client) client.destroy(); // newest runner wins
+          client = c;
+          c.write(JSON.stringify({ h: { busy, pid: process.pid, claudePid: claude.pid ?? 0, bg: lastBg } }) + '\n');
+          for (const s of buffered) c.write(s + '\n');
+          buffered = [];
+          size = 0;
+          if (exited !== null) setTimeout(bye, 2000).unref();
+        } else if (typeof f.i === 'string') {
+          if (f.i.includes('"type":"user"')) busy = true;
+          claude.stdin.write(f.i);
+        } else if (f.k) {
+          if (claude.pid) killTree(claude.pid);
+          setTimeout(bye, 1000).unref();
+        }
+      }
+    });
+  });
+  server.on('error', () => process.exit(1));
+  server.listen(cfg.pipe, () => {
+    if (!isWin) fs.chmodSync(cfg.pipe, 0o600);
+  });
+}
+
+main();

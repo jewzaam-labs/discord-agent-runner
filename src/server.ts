@@ -1,0 +1,179 @@
+// HTTP API v1 (docs/architecture/api.md): node:http(s), bearer auth, JSON bodies, SSE events.
+import http from 'node:http';
+import https from 'node:https';
+import fs from 'node:fs';
+import { checkBearer, type Config } from './config.ts';
+import type { Manager } from './manager.ts';
+import { RunnerError } from './paths.ts';
+import type { EventStore, RunnerEvent } from './store.ts';
+
+export interface ServerOptions {
+  config: Config;
+  manager: Manager;
+  store: EventStore;
+  token: string;
+  version: string;
+}
+
+const MAX_BODY = 4 * 1024 * 1024;
+const MAX_SSE_BACKLOG = 8 * 1024 * 1024;
+const KEEPALIVE_MS = 15000;
+
+type Handler = (key: string, body: unknown) => { status: number; body?: unknown };
+
+export function createRunnerServer(o: ServerOptions): http.Server & { closeStreams(): void } {
+  const { manager, store } = o;
+  const streams = new Set<http.ServerResponse>();
+
+  const send = (res: http.ServerResponse, status: number, body?: unknown) => {
+    if (res.headersSent) return;
+    const data = body === undefined ? '' : JSON.stringify(body);
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(data),
+      'cache-control': 'no-store',
+    });
+    res.end(data);
+  };
+
+  const readBody = (req: http.IncomingMessage): Promise<unknown> =>
+    new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let n = 0;
+      req.on('data', (c: Buffer) => {
+        n += c.length;
+        if (n > MAX_BODY) {
+          reject(new RunnerError(400, 'body too large'));
+          req.destroy();
+        } else chunks.push(c);
+      });
+      req.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        if (!text.trim()) return resolve({});
+        try {
+          resolve(JSON.parse(text));
+        } catch {
+          reject(new RunnerError(400, 'body is not valid JSON'));
+        }
+      });
+      req.on('error', reject);
+    });
+
+  const sseWrite = (res: http.ServerResponse, e: RunnerEvent) => {
+    if (res.writableLength > MAX_SSE_BACKLOG) return void res.destroy(); // a client that cannot keep up reconnects with since=
+    res.write(`id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`);
+  };
+
+  const events = (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => {
+    const raw = url.searchParams.get('since') ?? (req.headers['last-event-id'] as string | undefined);
+    let backlog: RunnerEvent[] = [];
+    if (raw !== null && raw !== undefined) {
+      if (!/^\d+$/.test(raw)) throw new RunnerError(400, 'since must be a sequence number');
+      const r = store.replay(Number(raw));
+      if (!r) return send(res, 410, { error: 'since is older than the replay buffer; re-read GET /v1/sessions' });
+      backlog = r;
+    }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-store',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+    res.write(': ok\n\n');
+    for (const e of backlog) sseWrite(res, e);
+    // Replay and subscribe happen in one tick, so no event falls between them.
+    const sub = (e: RunnerEvent) => sseWrite(res, e);
+    store.subscribers.add(sub);
+    streams.add(res);
+    const ka = setInterval(() => res.write(': keepalive\n\n'), KEEPALIVE_MS);
+    res.on('close', () => {
+      clearInterval(ka);
+      store.subscribers.delete(sub);
+      streams.delete(res);
+    });
+  };
+
+  const sessionRoutes: Record<string, Record<string, Handler>> = {
+    '': {
+      PUT: (key, body) => {
+        const { session, created } = manager.put(key, body);
+        return { status: created ? 201 : 200, body: session.view() };
+      },
+      GET: (key) => ({ status: 200, body: manager.get(key).view() }),
+      DELETE: (key) => {
+        manager.delete(key);
+        return { status: 204 };
+      },
+    },
+    messages: { POST: (key, body) => ({ status: 202, body: { queued: manager.message(key, body) } }) },
+    answer: {
+      POST: (key, body) => {
+        manager.answer(key, body);
+        return { status: 202 };
+      },
+    },
+    interrupt: {
+      POST: (key) => {
+        manager.interrupt(key);
+        return { status: 202 };
+      },
+    },
+    stop: {
+      POST: (key) => {
+        manager.stop(key);
+        return { status: 202 };
+      },
+    },
+  };
+
+  const handle = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    const url = new URL(req.url ?? '/', 'http://runner');
+    const method = req.method ?? 'GET';
+    const authed = checkBearer(req.headers.authorization, o.token);
+
+    if (url.pathname === '/v1/health' && method === 'GET') {
+      const ok = !manager.closing;
+      if (!authed) return send(res, ok ? 200 : 503, { ok });
+      return send(res, ok ? 200 : 503, { ok, version: o.version, live: manager.liveCount, cap: o.config.cap });
+    }
+    if (!authed) return send(res, 401, { error: 'missing or wrong bearer token' });
+    if (manager.closing) return send(res, 503, { error: 'runner is shutting down' });
+
+    if (url.pathname === '/v1/events' && method === 'GET') return events(req, res, url);
+    if (url.pathname === '/v1/sessions' && method === 'GET') return send(res, 200, manager.list());
+
+    const m = /^\/v1\/sessions\/([^/]+)(?:\/([a-z]+))?$/.exec(url.pathname);
+    const handler = m ? sessionRoutes[m[2] ?? '']?.[method] : undefined;
+    if (!m || !handler) return send(res, 404, { error: 'not found' });
+    let key = '';
+    try {
+      key = decodeURIComponent(m[1] ?? '');
+    } catch {
+      /* invalid below */
+    }
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(key)) return send(res, 400, { error: 'invalid key' });
+    const body = method === 'PUT' || method === 'POST' ? await readBody(req) : undefined;
+    const r = handler(key, body);
+    send(res, r.status, r.body);
+  };
+
+  const listener = (req: http.IncomingMessage, res: http.ServerResponse) => {
+    handle(req, res).catch((e: unknown) => {
+      if (e instanceof RunnerError) return send(res, e.status, { error: e.message });
+      send(res, 500, { error: 'internal error' }); // details stay out of responses
+      manager.o.logger.write('error', 'request failed', { detail: String((e as Error)?.stack ?? e) });
+    });
+  };
+
+  const { config } = o;
+  const server =
+    config.tlsCert && config.tlsKey
+      ? https.createServer({ cert: fs.readFileSync(config.tlsCert), key: fs.readFileSync(config.tlsKey) }, listener)
+      : http.createServer(listener);
+  return Object.assign(server, {
+    closeStreams() {
+      for (const r of streams) r.end();
+      streams.clear();
+    },
+  });
+}

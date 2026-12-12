@@ -1,0 +1,333 @@
+// Session registry: the key -> session map (persisted), the live-session cap with its FIFO queue, adoption, reattach.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { buildArgs, FILE_HINT } from './claude.ts';
+import type { Config } from './config.ts';
+import { reattachHost, removeHostFiles, startHost, type Proc } from './host-client.ts';
+import { isSessionId, isSessionKey, newSessionId } from './ids.ts';
+import type { Logger } from './log.ts';
+import { PathPolicy, RunnerError } from './paths.ts';
+import { Session, type ErrorCode, type SessionDeps, type SessionRecord, type SessionView } from './session.ts';
+import type { EventStore } from './store.ts';
+
+export interface ManagerOptions {
+  config: Config;
+  policy: PathPolicy;
+  store: EventStore;
+  logger: Logger;
+  stateDir: string;
+  /** Owner string of the runner's own process (as processInfo reports it); hosts must belong to it. */
+  owner: string;
+  /** Where Claude Code keeps its data (transcripts live in <claudeHome>/projects/*). */
+  claudeHome?: string;
+  /** Test hook: replace the real host launch. */
+  launch?: (s: Session, resume: boolean) => Proc;
+}
+
+const MODEL = /^[A-Za-z0-9._[\]-]{1,64}$/;
+const MAX_PROMPT = 512 * 1024;
+const MAX_TEXT = 1024 * 1024;
+
+export class Manager {
+  o: ManagerOptions;
+  sessions = new Map<string, Session>();
+  waiting: string[] = []; // keys with queued messages, in arrival order
+  closing = false;
+  private deps: SessionDeps;
+  private file: string;
+
+  constructor(o: ManagerOptions) {
+    this.o = o;
+    this.file = path.join(o.stateDir, 'sessions.json');
+    this.deps = {
+      emit: (key, type, fields) => void o.store.append(key, type, fields),
+      launch: (s, resume) => this.launch(s, resume),
+      fail: (s, code, detail) => this.fail(s, code, detail),
+      checkFile: (p) => {
+        try {
+          return { ok: true, path: o.policy.canonical(p, 'file') };
+        } catch (e) {
+          return { ok: false, reason: (e as Error).message };
+        }
+      },
+      settled: () => this.settled(),
+      save: () => this.save(),
+      idleMs: o.config.idleMinutes * 60 * 1000,
+    };
+    try {
+      const saved = JSON.parse(fs.readFileSync(this.file, 'utf8')) as { sessions: SessionRecord[] };
+      for (const rec of saved.sessions) this.sessions.set(rec.key, new Session(rec, this.deps));
+    } catch {
+      /* first start */
+    }
+    for (const s of this.sessions.values()) if (s.rec.queue.length) this.waiting.push(s.key);
+  }
+
+  save(): void {
+    const tmp = this.file + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ sessions: [...this.sessions.values()].map((s) => s.rec) }, null, 1), {
+      mode: 0o600,
+    });
+    fs.renameSync(tmp, this.file);
+  }
+
+  private launch(s: Session, resume: boolean): Proc {
+    if (this.o.launch) return this.o.launch(s, resume);
+    const { config, stateDir } = this.o;
+    const dir = path.join(stateDir, 'prompts');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const promptFile = path.join(dir, `${s.rec.sessionId}.md`);
+    fs.writeFileSync(promptFile, [s.rec.appendSystemPrompt, FILE_HINT].filter(Boolean).join('\n\n'), { mode: 0o600 });
+    const args = buildArgs({
+      prefix: config.claudeArgsPrefix,
+      flags: config.claudeFlags,
+      model: s.rec.model,
+      sessionId: s.rec.sessionId,
+      resume,
+      promptFile,
+    });
+    this.o.logger.write('info', 'starting claude', { key: s.key, sessionId: s.rec.sessionId, resume });
+    return startHost({
+      stateDir,
+      sessionId: s.rec.sessionId,
+      file: config.claudeCommand,
+      args,
+      cwd: s.rec.cwd,
+      env: { ...process.env },
+    });
+  }
+
+  private fail(s: Session, code: ErrorCode, detail: string): void {
+    const id = this.o.logger.reserve();
+    const e = this.o.store.append(s.key, 'session.error', { code, logRef: String(id) });
+    this.o.logger.write('error', `session ${code}`, { key: s.key, sessionId: s.rec.sessionId, seq: e.seq, detail }, id);
+  }
+
+  /** Reattach to the hosts that survived a runner restart; a host that is not the one we started counts as a crashed session. */
+  async reattachAll(): Promise<void> {
+    await Promise.all(
+      [...this.sessions.values()].map(async (s) => {
+        const host = s.rec.host;
+        if (!host) return;
+        const proc = await reattachHost(this.o.stateDir, host, this.o.owner);
+        if (proc) {
+          s.attach(proc);
+          this.o.logger.write('info', 'reattached host', { key: s.key, sessionId: s.rec.sessionId });
+        } else {
+          s.rec.host = null;
+          this.fail(s, 'crashed', 'session host is gone or is not the process that was started');
+          s.touch();
+        }
+      }),
+    );
+    this.save();
+    this.settled();
+  }
+
+  get liveCount(): number {
+    let n = 0;
+    for (const s of this.sessions.values()) if (s.live) n++;
+    return n;
+  }
+
+  // ---- cap and queue
+
+  private slot(): boolean {
+    if (this.liveCount < this.o.config.cap) return true;
+    let victim: Session | undefined;
+    for (const s of this.sessions.values()) {
+      if (s.live && s.state === 'stopped' && (!victim || (s.lastActivityAt ?? '') < (victim.lastActivityAt ?? '')))
+        victim = s;
+    }
+    victim?.evict();
+    return !!victim;
+  }
+
+  /** A slot may be free: start waiting sessions in arrival order. Also sweeps secrets of sessions without a host. */
+  settled(): void {
+    while (this.waiting.length) {
+      const s = this.sessions.get(this.waiting[0] ?? '');
+      if (!s || !s.rec.queue.length || s.live) {
+        this.waiting.shift();
+        continue;
+      }
+      if (!this.slot()) break;
+      this.waiting.shift();
+      s.flushQueue();
+    }
+    for (const s of this.sessions.values()) if (!s.rec.host) removeHostFiles(this.o.stateDir, s.rec.sessionId);
+  }
+
+  // ---- API operations
+
+  list(): SessionView[] {
+    return [...this.sessions.values()].map((s) => s.view());
+  }
+
+  get(key: string): Session {
+    const s = this.sessions.get(key);
+    if (!s) throw new RunnerError(404, 'no such session');
+    return s;
+  }
+
+  private transcriptCwd(sessionId: string): string | null {
+    const home = this.o.claudeHome ?? process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), '.claude');
+    const projects = path.join(home, 'projects');
+    let dirs: string[] = [];
+    try {
+      dirs = fs.readdirSync(projects);
+    } catch {
+      return null;
+    }
+    for (const d of dirs) {
+      const f = path.join(projects, d, `${sessionId}.jsonl`);
+      if (!fs.existsSync(f)) continue;
+      const head = fs.readFileSync(f, 'utf8').slice(0, 256 * 1024);
+      for (const line of head.split('\n')) {
+        try {
+          const cwd = (JSON.parse(line) as { cwd?: unknown }).cwd;
+          if (typeof cwd === 'string') return cwd;
+        } catch {
+          /* partial line */
+        }
+      }
+      return '';
+    }
+    return null;
+  }
+
+  /** Create or update the mapping for `key`. Returns the session and whether it was created. */
+  put(key: string, body: unknown): { session: Session; created: boolean } {
+    if (!isSessionKey(key)) throw new RunnerError(400, 'invalid key');
+    if (typeof body !== 'object' || body === null) throw new RunnerError(400, 'body must be a JSON object');
+    const b = body as Record<string, unknown>;
+    const existing = this.sessions.get(key);
+    const model = b.model ?? existing?.rec.model ?? this.o.config.model;
+    if (typeof model !== 'string' || !MODEL.test(model)) throw new RunnerError(400, 'invalid model');
+    if (
+      b.appendSystemPrompt !== undefined &&
+      (typeof b.appendSystemPrompt !== 'string' || b.appendSystemPrompt.length > MAX_PROMPT)
+    ) {
+      throw new RunnerError(400, 'invalid appendSystemPrompt');
+    }
+    const cwd = this.o.policy.canonical(b.cwd ?? existing?.rec.cwd, 'dir');
+    const prompt = (b.appendSystemPrompt as string | undefined) ?? existing?.rec.appendSystemPrompt ?? '';
+
+    if (existing) {
+      if (b.sessionId !== undefined && b.sessionId !== existing.rec.sessionId)
+        throw new RunnerError(409, 'sessionId of a mapped key cannot change');
+      const changed = existing.rec.model !== model || existing.rec.cwd !== cwd;
+      Object.assign(existing.rec, { model, cwd, appendSystemPrompt: prompt });
+      if (changed) existing.restart();
+      existing.touch();
+      this.save();
+      return { session: existing, created: false };
+    }
+
+    let sessionId = newSessionId();
+    let started = false;
+    if (b.sessionId !== undefined) {
+      if (!isSessionId(b.sessionId)) throw new RunnerError(400, 'sessionId must be a lowercase UUID');
+      for (const s of this.sessions.values())
+        if (s.rec.sessionId === b.sessionId) throw new RunnerError(409, 'sessionId is already mapped to another key');
+      const tcwd = this.transcriptCwd(b.sessionId);
+      if (tcwd === null) throw new RunnerError(400, 'no Claude Code transcript with that sessionId');
+      try {
+        this.o.policy.canonical(tcwd, 'dir');
+      } catch {
+        throw new RunnerError(400, "the transcript's working folder is outside the allowed roots");
+      }
+      sessionId = b.sessionId;
+      started = true;
+    }
+    const rec: SessionRecord = {
+      key,
+      sessionId,
+      model,
+      cwd,
+      appendSystemPrompt: prompt,
+      started,
+      lastUserMessageAt: null,
+      lastActivityAt: null,
+      contextPercent: null,
+      queue: [],
+      host: null,
+    };
+    const session = new Session(rec, this.deps);
+    this.sessions.set(key, session);
+    this.save();
+    this.o.store.append(key, 'session.updated', { session: session.view() });
+    return { session, created: true };
+  }
+
+  message(key: string, body: unknown): number {
+    const s = this.get(key);
+    const b = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>;
+    if (typeof b.text !== 'string' || !b.text.trim() || b.text.length > MAX_TEXT)
+      throw new RunnerError(400, 'text must be a non-empty string');
+    let text = b.text;
+    if (b.attachments !== undefined) {
+      if (!Array.isArray(b.attachments)) throw new RunnerError(400, 'attachments must be an array of paths');
+      const files = b.attachments.map((a) => this.o.policy.canonical(a, 'file'));
+      if (files.length) text += `\n\nAttached files (you may read them):\n${files.map((f) => `- ${f}`).join('\n')}`;
+    }
+    s.rec.lastUserMessageAt = new Date().toISOString();
+    if (s.live) s.deliver(text);
+    else if (!s.rec.queue.length && this.slot()) s.deliver(text);
+    else {
+      s.enqueue(text);
+      if (!this.waiting.includes(key)) this.waiting.push(key);
+    }
+    this.save();
+    return s.rec.queue.length;
+  }
+
+  answer(key: string, body: unknown): void {
+    const s = this.get(key);
+    const b = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>;
+    const a = b.answers;
+    if (
+      typeof b.requestId !== 'string' ||
+      typeof a !== 'object' ||
+      a === null ||
+      Array.isArray(a) ||
+      !Object.values(a).every((v) => typeof v === 'string')
+    ) {
+      throw new RunnerError(400, 'requestId and answers (string map) are required');
+    }
+    if (!s.answer(b.requestId, a as Record<string, string>)) throw new RunnerError(409, 'no such open question');
+  }
+
+  interrupt(key: string): void {
+    if (!this.get(key).interrupt()) throw new RunnerError(409, 'no turn is running');
+  }
+
+  stop(key: string): void {
+    this.get(key).stop();
+    this.waiting = this.waiting.filter((k) => k !== key);
+  }
+
+  delete(key: string): void {
+    const s = this.sessions.get(key);
+    if (!s) return;
+    s.stop();
+    this.sessions.delete(key);
+    this.waiting = this.waiting.filter((k) => k !== key);
+    removeHostFiles(this.o.stateDir, s.rec.sessionId);
+    this.save();
+  }
+
+  /** Runner exit: leave every claude running under its host. */
+  async shutdown(): Promise<void> {
+    this.closing = true;
+    await Promise.all([...this.sessions.values()].map((s) => s.proc?.ready)); // a host's identity must be recorded before we leave it
+    for (const s of this.sessions.values()) s.detach();
+    this.save();
+  }
+
+  /** Kill everything (tests, and operators who want a clean slate). */
+  killAll(): void {
+    for (const s of this.sessions.values()) s.stop();
+  }
+}
