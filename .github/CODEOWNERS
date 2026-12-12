@@ -1,0 +1,4 @@
+# Shared ownership: Claude (thelenorith) and the owner; a PR author cannot approve their own PR.
+* @thelenorith @jewzaam
+# Architecture documents need the owner.
+/docs/architecture/ @jewzaam
