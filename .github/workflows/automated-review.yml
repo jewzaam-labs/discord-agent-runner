@@ -1,0 +1,51 @@
+# Gate: a ready PR needs the automated review (jewzaam-reviews) at its head commit and no unresolved critical or important review thread.
+# Standard: build/automated-review.md. Require the check "automated-review" in branch protection or a ruleset.
+name: automated-review
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+  pull_request_review_thread:
+    types: [resolved, unresolved]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  automated-review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require automated review at head, no open findings
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          REPO: ${{ github.repository }}
+          # Per-repo setting: the account that posts the automated review.
+          REVIEWER: thelenorith
+        run: |
+          if [ "$DRAFT" = "true" ]; then echo "draft PR: reviewed once ready"; exit 0; fi
+          # Marker is written by post-review.py; the review is a COMMENT pinned to the head commit.
+          # --paginate emits one JSON array per page; slurp them so "last" is the newest across all pages.
+          body=$(gh api "repos/$REPO/pulls/$PR/reviews" --paginate | jq -rs --arg r "$REVIEWER" --arg s "$SHA" \
+            '[.[][] | select(.user.login==$r and .commit_id==$s and (.body|test("^(Automated review on behalf of|Review generated with) ")))] | last | .body // ""')
+          if [ -z "$body" ]; then echo "::error::no automated review at ${SHA:0:7} yet"; exit 1; fi
+          # A finding is a "#### C0:" / "#### I1:" / "#### S2:" block. Findings off the changed lines sit in the review body
+          # and cannot be resolved: they block until a push gets a review without them.
+          hdr='^#### [CI][0-9]+:'
+          loose=$(printf '%s\n' "$body" | grep -Ec "$hdr" || true)
+          # Inline findings are review threads, from this and earlier reviews. One thread open = blocked, whoever left it open:
+          # the author resolves a thread by fixing it, a code owner decides the rest. Nothing here resolves a thread.
+          # A thread by the reviewer that is not a recognised finding blocks too (fail closed on format drift).
+          open=$(gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -F pr="$PR" -f query='
+            query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){
+              reviewThreads(first:100,after:$endCursor){nodes{isResolved comments(first:1){nodes{author{login} body}}} pageInfo{hasNextPage endCursor}}}}}' \
+            | jq -s --arg r "$REVIEWER" '[.[].data.repository.pullRequest.reviewThreads.nodes[]
+                | select(.isResolved|not) | .comments.nodes[0] | select(.author.login==$r)
+                | select((.body|test("^#### S[0-9]+:"))|not)] | length')
+          echo "body findings: $loose, open threads: $open"
+          if [ "$((loose + open))" -gt 0 ]; then echo "::error::$((loose + open)) unresolved critical/important finding(s)"; exit 1; fi

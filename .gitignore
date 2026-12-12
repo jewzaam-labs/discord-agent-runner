@@ -1,0 +1,5 @@
+node_modules/
+.worktrees/
+coverage/
+*.log
+.tmp-*/
