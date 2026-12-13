@@ -16,6 +16,12 @@ export function stderrSummary(text: string): { stderrFirst: string; stderrBytes:
   return { stderrFirst: t.split('\n')[0]!.trimEnd().slice(0, 120), stderrBytes: Buffer.byteLength(text) };
 }
 
+/** Same for a failed turn's result text. */
+export function resultSummary(text: string): { resultFirst: string; resultBytes: number } {
+  const { stderrFirst, stderrBytes } = stderrSummary(text);
+  return { resultFirst: stderrFirst, resultBytes: stderrBytes };
+}
+
 const KEEP = 5;
 const TAIL_BYTES = 64 * 1024;
 

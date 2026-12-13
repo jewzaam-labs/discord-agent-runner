@@ -45,6 +45,7 @@ export class Manager {
       emit: (key, type, fields) => void o.store.append(key, type, fields),
       launch: (s, resume) => this.launch(s, resume),
       fail: (s, code, detail) => this.fail(s, code, detail),
+      hostNote: (s, label, detail) => void this.hostNote(s, label, detail),
       checkFile: (p) => {
         try {
           return { ok: true, path: o.policy.canonical(p, 'file') };
@@ -165,20 +166,20 @@ export class Manager {
     return path.join(this.o.stateDir, 'prompts', `${sessionId}.md`);
   }
 
-  private fail(s: Session, code: ErrorCode, detail: string): void {
-    const id = this.o.logger.reserve();
+  /** Append a line to the owner-only host log; runner.log keeps summaries only. */
+  private hostNote(s: Session, label: string, detail: string): string {
     const hostLog = hostLogPath(this.o.stateDir, s.rec.sessionId);
-    // runner.log gets a one-line summary only; the full detail goes to the owner-only host log.
     try {
-      fs.appendFileSync(
-        hostLog,
-        `${new Date().toISOString()} ${code}: ${detail}
-`,
-        { mode: 0o600 },
-      );
+      fs.appendFileSync(hostLog, `${new Date().toISOString()} ${label}: ${detail}\n`, { mode: 0o600 });
     } catch {
       /* the summary in runner.log still stands */
     }
+    return hostLog;
+  }
+
+  private fail(s: Session, code: ErrorCode, detail: string): void {
+    const id = this.o.logger.reserve();
+    const hostLog = this.hostNote(s, code, detail);
     const e = this.o.store.append(s.key, 'session.error', { code, logRef: String(id) });
     this.o.logger.write(
       'error',

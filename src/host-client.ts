@@ -95,6 +95,7 @@ export class HostProc extends EventEmitter implements Proc {
       let stage: 'nonce' | 'proof' | 'ok' = 'nonce'; // nothing but the handshake is trusted until 'ok'
       s.on('connect', () => (up = true));
       s.on('data', (d: string) => {
+        if (this.closed) return;
         buf += d;
         let i: number;
         while ((i = buf.indexOf('\n')) >= 0) {
@@ -226,6 +227,7 @@ export class HostProc extends EventEmitter implements Proc {
   /** Drop the connection; claude keeps running under its host. */
   detach() {
     this.closed = true;
+    this.conn?.destroy(); // also a handshake in progress: it must not ack a replay nobody consumed
     this.sock?.destroy();
     this.removeAllListeners();
   }

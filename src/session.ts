@@ -1,5 +1,5 @@
 // One Claude Code session: the running/pending/stopped state machine over a Proc (a session host connection).
-import { stderrSummary } from './log.ts';
+import { resultSummary, stderrSummary } from './log.ts';
 import { randomUUID } from 'node:crypto';
 import {
   DLL_INIT,
@@ -71,6 +71,8 @@ export interface SessionDeps {
   launch(s: Session, resume: boolean): Proc;
   /** Record a failure in the local log and emit session.error with its logRef. */
   fail(s: Session, code: ErrorCode, detail: string): void;
+  /** Append full text to the owner-only host log. */
+  hostNote(s: Session, label: string, detail: string): void;
   /** Resolve a requested file path: the canonical path, or a refusal reason. */
   checkFile(p: string): { ok: true; path: string } | { ok: false; reason: string };
   /** A host is recorded but not attached (its reattach failed): re-check it; the caller keeps the message queued meanwhile. */
@@ -440,7 +442,15 @@ export class Session {
   private result(e: Msg) {
     const interrupted = this.interrupting && e.subtype === 'error_during_execution';
     const isError = !interrupted && (!!e.is_error || e.subtype !== 'success');
-    if (isError) this.log('turn ended in error', { subtype: e.subtype, is_error: !!e.is_error }, 'warn');
+    if (isError) {
+      const detail = typeof e.result === 'string' ? e.result : '';
+      this.log(
+        'turn ended in error',
+        { subtype: e.subtype, is_error: !!e.is_error, ...(detail && resultSummary(detail)) },
+        'warn',
+      );
+      if (detail) this.deps.hostNote(this, 'turn error', detail);
+    }
     this.interrupting = false;
     this.pending = [];
     const mus: Msg = e.modelUsage ?? {};

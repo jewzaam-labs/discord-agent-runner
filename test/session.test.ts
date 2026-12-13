@@ -31,6 +31,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
   const launches: boolean[] = [];
   const fails: { code: ErrorCode; detail: string }[] = [];
   const logs: { msg: string; [k: string]: unknown }[] = [];
+  const notes: { label: string; detail: string }[] = [];
   const ctl = { throwLaunch: false };
   const saves: number[] = []; // queue length at each save
   let settled = 0;
@@ -45,6 +46,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
       return p;
     },
     fail: (_s, code, detail) => void fails.push({ code, detail }),
+    hostNote: (_s, label, detail) => void notes.push({ label, detail }),
     checkFile: (p) =>
       p.startsWith('/ok') ? { ok: true, path: p } : { ok: false, reason: 'outside the allowed roots' },
     recheckHost: () => void rechecks++,
@@ -78,6 +80,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
     launches,
     fails,
     logs,
+    notes,
     types,
     settled: () => settled,
     rechecks: () => rechecks,
@@ -583,10 +586,18 @@ second line
     ['warn', 'k', 's', 'e'.repeat(120), 2 + 600 + 1 + 11 + 1, false],
   );
   assert.ok(!JSON.stringify(t.logs).includes('second line'));
-  t.proc().out({ ...result(), subtype: 'error_max_turns', is_error: true, result: 'SECRET' });
+  t.proc().out({ ...result(), subtype: 'error_max_turns', is_error: true, result: `${'b'.repeat(200)}\nSECRET` });
   const r = t.logs.find((l) => l.msg === 'turn ended in error')!;
-  assert.deepEqual([r.level, r.key, r.sessionId, r.subtype, r.is_error], ['warn', 'k', 's', 'error_max_turns', true]);
+  assert.deepEqual(
+    [r.level, r.key, r.sessionId, r.subtype, r.is_error, r.resultFirst, r.resultBytes],
+    ['warn', 'k', 's', 'error_max_turns', true, 'b'.repeat(120), 200 + 1 + 6],
+  );
   assert.ok(!JSON.stringify(r).includes('SECRET'));
+  assert.deepEqual(
+    t.notes,
+    [{ label: 'turn error', detail: `${'b'.repeat(200)}\nSECRET` }],
+    'full text to the host log',
+  );
 });
 
 test('a reattached session that crashes before any new output is crashed, not resume_failed', () => {
