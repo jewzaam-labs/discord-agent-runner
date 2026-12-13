@@ -12,6 +12,8 @@ import { isWin, killTree } from './platform.ts';
 
 const GRACE_MS = 60 * 60 * 1000; // claude gone and nobody collected the exit: leave after this
 const AUTH_MS = 5000;
+const PREAUTH_MAX_BYTES = 1024; // the auth frame is about 60 bytes
+const PREAUTH_MAX_SOCKETS = 4;
 const digest = (s: string) => createHash('sha256').update(s).digest();
 
 interface HostConfig {
@@ -93,18 +95,28 @@ function main(): void {
     setTimeout(bye, client ? 2000 : GRACE_MS).unref();
   });
 
+  let unauthed = 0;
   const server = net.createServer((c) => {
     let authed = false;
     let buf = '';
+    if (unauthed >= PREAUTH_MAX_SOCKETS) return void c.destroy();
+    unauthed++;
+    let counted = true;
+    const settle = () => {
+      if (counted) unauthed--;
+      counted = false;
+    };
     c.setEncoding('utf8');
     const deadline = setTimeout(() => !authed && c.destroy(), AUTH_MS);
     c.on('error', () => {});
     c.on('close', () => {
+      settle();
       clearTimeout(deadline);
       if (client === c) client = null;
     });
     c.on('data', (d: string) => {
       buf += d;
+      if (!authed && buf.length > PREAUTH_MAX_BYTES) return void c.destroy();
       let i: number;
       while ((i = buf.indexOf('\n')) >= 0) {
         const l = buf.slice(0, i);
@@ -118,6 +130,7 @@ function main(): void {
         if (!authed) {
           if (typeof f.a !== 'string' || !timingSafeEqual(digest(f.a), digest(secret))) return void c.destroy();
           authed = true;
+          settle();
           clearTimeout(deadline);
           if (client) client.destroy(); // newest runner wins
           client = c;
@@ -130,7 +143,7 @@ function main(): void {
           if (f.i.includes('"type":"user"')) busy = true;
           claude.stdin.write(f.i);
         } else if (f.k) {
-          if (claude.pid) killTree(claude.pid);
+          if (claude.pid) killTree(claude.pid, (m) => emit({ e: `kill of claude pid ${claude.pid} failed: ${m}` }));
           setTimeout(bye, 1000).unref();
         }
       }

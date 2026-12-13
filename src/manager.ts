@@ -56,10 +56,27 @@ export class Manager {
       idleMs: o.config.idleMinutes * 60 * 1000,
     };
     try {
-      const saved = JSON.parse(fs.readFileSync(this.file, 'utf8')) as { sessions: SessionRecord[] };
-      for (const rec of saved.sessions) this.sessions.set(rec.key, new Session(rec, this.deps));
-    } catch {
-      /* first start */
+      const saved = JSON.parse(fs.readFileSync(this.file, 'utf8')) as { sessions?: unknown };
+      if (!Array.isArray(saved.sessions)) throw new Error('"sessions" is not an array');
+      for (const rec of saved.sessions as unknown[]) {
+        if (!isSessionRecord(rec)) throw new Error('invalid session record');
+        this.sessions.set(rec.key, new Session(rec, this.deps));
+      }
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+        // corrupt or unreadable state: keep a copy and say so instead of silently starting empty
+        const backup = `${this.file}.bad-${Date.now()}`;
+        try {
+          fs.copyFileSync(this.file, backup);
+        } catch {
+          /* unreadable: nothing to copy */
+        }
+        o.logger.write('error', 'sessions.json unreadable; starting with no sessions', {
+          detail: (e as Error).message,
+          backup,
+        });
+        this.sessions.clear();
+      }
     }
     for (const s of this.sessions.values()) if (s.rec.queue.length) this.waiting.push(s.key);
   }
@@ -183,7 +200,7 @@ export class Manager {
     for (const d of dirs) {
       const f = path.join(projects, d, `${sessionId}.jsonl`);
       if (!fs.existsSync(f)) continue;
-      const head = fs.readFileSync(f, 'utf8').slice(0, 256 * 1024);
+      const head = readHead(f, 256 * 1024);
       for (const line of head.split('\n')) {
         try {
           const cwd = (JSON.parse(line) as { cwd?: unknown }).cwd;
@@ -330,4 +347,21 @@ export class Manager {
   killAll(): void {
     for (const s of this.sessions.values()) s.stop();
   }
+}
+
+/** The first `max` bytes of a file as UTF-8, without reading the rest. */
+function readHead(file: string, max: number): string {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(max);
+    const n = fs.readSync(fd, buf, 0, max, 0);
+    return buf.subarray(0, n).toString('utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function isSessionRecord(r: unknown): r is SessionRecord {
+  const o = r as Partial<SessionRecord> | null;
+  return !!o && typeof o.key === 'string' && typeof o.sessionId === 'string' && Array.isArray(o.queue);
 }

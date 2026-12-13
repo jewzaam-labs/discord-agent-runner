@@ -1,0 +1,75 @@
+// Review fixes: config fails closed, logging never throws, corrupt state is kept and reported, kills report failure, host pre-auth limits.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { defaultConfig, parseConfig } from '../src/config.ts';
+import { Logger } from '../src/log.ts';
+import { killTree } from '../src/platform.ts';
+import { startHarness } from '../testkit/harness.ts';
+
+test('config rejects unknown keys and relative quarantine paths', () => {
+  assert.throws(() => parseConfig({ ...defaultConfig(), allowedRoot: ['/x'] }), /unknown key\(s\): allowedRoot/);
+  assert.throws(() => parseConfig({ ...defaultConfig(), quarantine: ['rel/q'] }), /quarantine.*absolute/);
+  assert.doesNotThrow(() => parseConfig({ ...defaultConfig(), tlsCert: undefined }));
+});
+
+test('a log write failure degrades to stderr and does not throw', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-log-'));
+  try {
+    const log = new Logger(dir, true);
+    fs.mkdirSync(log.file); // a directory where the log file should be: appends fail
+    const id = log.write('error', 'still fine');
+    assert.equal(typeof id, 'number');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('killing a process that is already gone is not reported as a failure', async () => {
+  const fails: string[] = [];
+  killTree(2 ** 22 + 12345, (m) => fails.push(m)); // no such pid
+  await new Promise((r) => setTimeout(r, 3000));
+  assert.deepEqual(fails, []);
+});
+
+test('a corrupt sessions.json is backed up and reported, not silently replaced', async () => {
+  const h = await startHarness({ cap: 1 });
+  try {
+    await h.restart(() => fs.writeFileSync(path.join(h.stateDir, 'sessions.json'), '{not json'));
+    const files = fs.readdirSync(h.stateDir);
+    assert.ok(
+      files.some((f) => f.startsWith('sessions.json.bad-')),
+      files.join(','),
+    );
+    const log = fs.readFileSync(path.join(h.stateDir, 'runner.log'), 'utf8');
+    assert.match(log, /sessions\.json unreadable/);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('a host drops oversized unauthenticated input', async (t) => {
+  const h = await startHarness({ cap: 1 });
+  try {
+    await h.api('PUT', '/v1/sessions/k1', { model: 'sonnet', cwd: h.root });
+    await h.api('POST', '/v1/sessions/k1/messages', { text: 'hi' });
+    const metaDir = fs.readdirSync(h.stateDir).find((f) => f === 'hosts');
+    if (!metaDir) return t.skip('host metadata folder not found');
+    const meta = fs.readdirSync(path.join(h.stateDir, 'hosts')).find((f) => f.endsWith('.json'));
+    if (!meta) return t.skip('no host metadata yet');
+    const pipe = (JSON.parse(fs.readFileSync(path.join(h.stateDir, 'hosts', meta), 'utf8')) as { pipe?: string }).pipe;
+    if (!pipe) return t.skip('host metadata has no pipe');
+    const closed = await new Promise<boolean>((resolve) => {
+      const c = net.connect(pipe, () => c.write('x'.repeat(4096)));
+      c.on('close', () => resolve(true));
+      c.on('error', () => resolve(true));
+      setTimeout(() => resolve(false), 3000);
+    });
+    assert.ok(closed, 'connection should be closed after oversized pre-auth input');
+  } finally {
+    await h.cleanup();
+  }
+});
