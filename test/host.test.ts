@@ -1,14 +1,18 @@
 // Session hosts: sessions outlive the runner, reattach verifies the host, the host demands its secret.
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { userMessage } from '../src/claude.ts';
 import { nonce, proof } from '../src/handshake.ts';
 import { HostProc, secretPath as hostFile } from '../src/host-client.ts';
 import { isWin } from '../src/platform.ts';
 import { killTree } from '../src/platform.ts';
-import { newSession, sleep, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
+import { FAKE, newSession, sleep, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
 
 let h: Harness;
 before(async () => {
@@ -192,4 +196,106 @@ test('unauthenticated connections cannot lock the host out: the oldest is droppe
   for (const c of idle) c.destroy();
   killTree(host.pid);
   await sleep(300);
+});
+
+test('one chunk holding host proof, hello and more than 1 KB of replayed output is accepted and acknowledged', async () => {
+  const pipe = isWin ? `\\\\.\\pipe\\dar-chunk-${nonce()}` : path.join(h.tmp, `chunk-${nonce().slice(0, 8)}.sock`);
+  const big = 'x'.repeat(3000);
+  const got: string[] = [];
+  const server = net.createServer((c) => {
+    c.setEncoding('utf8');
+    const n = nonce();
+    c.write(JSON.stringify({ n }) + '\n');
+    let buf = '';
+    c.on('data', (d: string) => {
+      buf += d;
+      for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+        const f = JSON.parse(buf.slice(0, i)) as { n?: string };
+        got.push(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+        if (f.n)
+          c.write(
+            [
+              { a: proof('s4', f.n, 'host') },
+              { h: { busy: false, pid: 1, claudePid: 2, bg: null } },
+              { o: big },
+              { r: 1 },
+            ]
+              .map((x) => JSON.stringify(x) + '\n')
+              .join(''),
+          );
+      }
+    });
+    c.on('error', () => {});
+  });
+  await new Promise<void>((r) => server.listen(pipe, r));
+  const p = new HostProc({ sessionId: 's', pid: 1, startTime: null, owner: null, pipe }, 's4', 600);
+  const out = await new Promise<string>((r) => p.once('out', r));
+  assert.equal(out, big);
+  await waitUntil(() => got.some((g) => g.includes('"ak":1')));
+  p.detach();
+  server.close();
+});
+
+test('the host keeps its replay buffer until the runner acknowledges it: a dropped connection never loses output', async () => {
+  const dir = fs.mkdtempSync(path.join(h.tmp, 'rh-'));
+  const pipe = isWin ? `\\\\.\\pipe\\dar-rh-${nonce()}` : path.join(dir, 'h.sock');
+  const secretFile = path.join(dir, 'secret');
+  fs.writeFileSync(secretFile, 'rh-secret');
+  const cfg = path.join(dir, 'cfg.json');
+  fs.writeFileSync(
+    cfg,
+    JSON.stringify({
+      file: process.execPath,
+      args: [FAKE, '--session-id', randomUUID()],
+      cwd: dir,
+      pipe,
+      secretFile,
+      capBytes: 1e6,
+    }),
+  );
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../src/host.ts', import.meta.url)), cfg], {
+    stdio: 'ignore',
+    env: { ...process.env, FAKE_STATE_DIR: path.join(dir, 'fake') },
+  });
+  /** Handshake, optionally send input, collect frames until `until` matches; then drop the socket (ack first when asked). */
+  const session = async (opts: { send?: string; until: (all: string) => boolean; ack?: boolean }) => {
+    let c!: net.Socket;
+    await waitUntil(
+      () =>
+        new Promise<boolean>((r) => {
+          c = net.connect(pipe, () => r(true));
+          c.on('error', () => r(false)); // host still starting
+        }),
+      10000,
+    );
+    c.setEncoding('utf8');
+    let all = '';
+    c.on('error', () => {});
+    c.on('data', (d: string) => {
+      all += d;
+      const first = all.split('\n')[0]!;
+      if (first.startsWith('{"n"') && !all.includes('"a"') && all.endsWith('\n') && !(c as { sent?: boolean }).sent) {
+        (c as { sent?: boolean }).sent = true;
+        c.write(JSON.stringify({ a: proof('rh-secret', JSON.parse(first).n, 'runner'), n: nonce() }) + '\n');
+        if (opts.send) c.write(JSON.stringify({ i: opts.send }) + '\n');
+      }
+    });
+    await waitUntil(() => opts.until(all), 10000);
+    if (opts.ack) c.write(JSON.stringify({ ak: 1 }) + '\n');
+    await sleep(100);
+    c.destroy();
+    return all;
+  };
+  const euros = (s: string) => (s.match(/€/g) ?? []).length;
+  try {
+    // A connects (empty replay, never acknowledges), makes claude print 2000 euro signs, drops.
+    await session({ send: userMessage('BIG 2000'), until: (a) => euros(a) >= 2000 });
+    // B and C see the replay again (no ack), D acknowledges it, E finds the buffer empty.
+    assert.ok(euros(await session({ until: (a) => a.includes('"r":1') })) >= 2000, 'replayed after a drop');
+    assert.ok(euros(await session({ until: (a) => a.includes('"r":1'), ack: true })) >= 2000, 'replayed again');
+    assert.equal(euros(await session({ until: (a) => a.includes('"r":1') })), 0, 'acknowledged output is gone');
+  } finally {
+    child.kill();
+  }
 });
