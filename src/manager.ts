@@ -139,6 +139,9 @@ export class Manager {
   }
 
   private launch(s: Session, resume: boolean): Proc {
+    // sessions.json is not trusted for the work folder: the path policy may have been tightened since the session was made.
+    // A refusal throws; Session.launch reports it as spawn_failed and starts nothing.
+    s.rec.cwd = this.o.policy.canonical(s.rec.cwd, 'dir');
     if (this.o.launch) return this.o.launch(s, resume);
     const { config, stateDir } = this.o;
     const dir = path.join(stateDir, 'prompts');
@@ -175,10 +178,12 @@ export class Manager {
     return path.join(this.o.stateDir, 'prompts', `${sessionId}.md`);
   }
 
-  /** Append a line to the owner-only host log; runner.log keeps summaries only. */
+  /** Append a line to the owner-only host log; runner.log keeps summaries only. Routine stderr stops at HOST_LOG_CAP; failures are always written. */
   private hostNote(s: Session, label: string, detail: string): string {
     const hostLog = hostLogPath(this.o.stateDir, s.rec.sessionId);
     try {
+      if (label === 'stderr' && fileSize(hostLog) > HOST_LOG_CAP) return hostLog;
+      fs.mkdirSync(path.dirname(hostLog), { recursive: true, mode: 0o700 }); // a launch refused before any host start
       fs.appendFileSync(hostLog, `${new Date().toISOString()} ${label}: ${detail}\n`, { mode: 0o600 });
     } catch {
       /* the summary in runner.log still stands */
@@ -499,6 +504,15 @@ function readHead(file: string, max: number): string {
     fs.closeSync(fd);
   }
 }
+
+const HOST_LOG_CAP = 10 * 1024 * 1024;
+const fileSize = (f: string): number => {
+  try {
+    return fs.statSync(f).size;
+  } catch {
+    return 0;
+  }
+};
 
 function isSessionRecord(r: unknown): r is SessionRecord {
   const o = r as Partial<SessionRecord> | null;

@@ -29,7 +29,7 @@ function setup() {
     config: { cap: 5, idleMinutes: 1 },
     store: { append: () => ({ seq: 1 }) },
     logger: { write: (_l: string, msg: string) => void logs.push(msg), reserve: () => 1 },
-    policy: {},
+    policy: { canonical: (p: string) => p },
     stateDir: dir,
     owner: 'me',
     launch: (_s: unknown, resume: boolean) => (launches.push(resume), new FakeProc() as unknown as Proc),
@@ -46,6 +46,41 @@ const withLookup = async (lookup: typeof probes.lookup, fn: () => Promise<void>)
     probes.lookup = real;
   }
 };
+
+test('a stored cwd the path policy now refuses is spawn_failed and nothing is launched', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dar-mgr-'));
+  const rec = {
+    key: 'k',
+    sessionId: 'k',
+    model: 'sonnet',
+    cwd: dir,
+    appendSystemPrompt: '',
+    started: false,
+    queue: [],
+  };
+  fs.writeFileSync(path.join(dir, 'sessions.json'), JSON.stringify({ version: 1, sessions: [rec] }));
+  const launches: string[] = [];
+  const errors: unknown[] = [];
+  const m = new Manager({
+    config: { cap: 1, idleMinutes: 1 },
+    store: {
+      append: (_k: string, type: string, f: unknown) => (type === 'session.error' && errors.push(f), { seq: 1 }),
+    },
+    logger: { write: () => 1, reserve: () => 1 },
+    policy: {
+      canonical: () => {
+        throw new Error('dir is outside the allowed roots');
+      },
+    },
+    stateDir: dir,
+    owner: 'me',
+    launch: (s: { key: string }) => (launches.push(s.key), new FakeProc() as unknown as Proc),
+  } as unknown as ConstructorParameters<typeof Manager>[0]);
+  m.message('k', { text: 'hi' });
+  assert.deepEqual(launches, []);
+  assert.deepEqual(errors, [{ code: 'spawn_failed', logRef: '1' }]);
+  assert.match(fs.readFileSync(path.join(dir, 'hosts', 'k.log'), 'utf8'), /outside the allowed roots/);
+});
 
 test('host state unknown: the message stays queued and no second host is launched', async () => {
   const t = setup();
@@ -108,7 +143,7 @@ test('at the cap a failed launch leaves the idle session live; a successful one 
     config: { cap: 1, idleMinutes: 1 },
     store: { append: () => ({ seq: 1 }) },
     logger: { write: () => 1, reserve: () => 1 },
-    policy: {},
+    policy: { canonical: (p: string) => p },
     stateDir: dir,
     owner: 'me',
     launch: (s: { key: string }) => {
