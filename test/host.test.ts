@@ -142,6 +142,44 @@ test('the runner skips null and number frames from the host, before and after th
   f.close();
 });
 
+test('detach during the handshake never acks: a fresh reattach still gets the replay', async () => {
+  const secret = 'dh';
+  const pipe = isWin ? `\\\\.\\pipe\\dar-dh-${nonce()}` : path.join(h.tmp, `dh-${nonce().slice(0, 8)}.sock`);
+  let acked = false;
+  let conns = 0;
+  const server = net.createServer((c) => {
+    const first = ++conns === 1;
+    c.setEncoding('utf8');
+    const n = nonce();
+    let buf = '';
+    c.on('data', (d: string) => {
+      buf += d;
+      for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+        const f = JSON.parse(buf.slice(0, i)) as { a?: string; n?: string; ak?: number };
+        buf = buf.slice(i + 1);
+        if (f.ak) acked = true;
+        else if (f.n) {
+          c.write(JSON.stringify({ a: proof(secret, 'host', n, f.n, pipe) }) + '\n');
+          c.write(JSON.stringify({ o: 'replay' }) + '\n' + JSON.stringify({ r: 1 }) + '\n');
+        }
+      }
+    });
+    c.on('error', () => {});
+    setTimeout(() => c.write(JSON.stringify({ n }) + '\n'), first ? 150 : 0); // the first handshake is slow
+  });
+  await new Promise<void>((r) => server.listen(pipe, r));
+  const host = { sessionId: 's', pid: 1, startTime: null, owner: null, pipe };
+  const p1 = new HostProc(host, secret, 600);
+  await waitUntil(() => conns === 1);
+  p1.detach();
+  await sleep(400);
+  assert.equal(acked, false, 'a detached handshake sent no ack');
+  const p2 = new HostProc(host, secret, 600);
+  assert.equal(await new Promise<string>((r) => p2.once('out', r)), 'replay');
+  p2.detach();
+  server.close();
+});
+
 test('the host skips null and number frames from a runner, before and after the handshake', async () => {
   const dir = fs.mkdtempSync(path.join(h.tmp, 'nf-'));
   const pipe = isWin ? `\\\\.\\pipe\\dar-nf-${nonce()}` : path.join(dir, 'h.sock');
