@@ -607,3 +607,29 @@ test('reattach retries a failing lookup 3 times, then throws instead of declarin
     probes.lookup = real;
   }
 });
+
+test('Linux host kill: SIGTERM to the host first, SIGKILL to its group only after the grace', async () => {
+  const s = await sleeper();
+  const real = { ...probes };
+  const sent: [number, string][] = [];
+  Object.assign(probes, {
+    win: false,
+    graceMs: 300,
+    lookup: () => Promise.resolve({ startTime: s.host.startTime!, owner: s.host.owner! }),
+    signal: (pid: number, sig: string) => void sent.push([pid, sig]),
+  });
+  const pid = s.host.pid;
+  try {
+    const p = new HostProc({ ...s.host, pipe: 'none.sock' }, 'x', 100, undefined, h.tmp);
+    p.kill();
+    await waitUntil(() => sent.length === 2);
+    assert.deepEqual(sent, [
+      [pid, 'SIGTERM'],
+      [-pid, 'SIGKILL'],
+    ]);
+  } finally {
+    Object.assign(probes, real);
+    killTree(pid);
+    await s.gone;
+  }
+});

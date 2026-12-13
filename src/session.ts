@@ -73,6 +73,8 @@ export interface SessionDeps {
   fail(s: Session, code: ErrorCode, detail: string): void;
   /** Resolve a requested file path: the canonical path, or a refusal reason. */
   checkFile(p: string): { ok: true; path: string } | { ok: false; reason: string };
+  /** A host is recorded but not attached (its reattach failed): re-check it; the caller keeps the message queued meanwhile. */
+  recheckHost(s: Session): void;
   /** A slot may have become free or evictable. */
   settled(): void;
   save(): void;
@@ -170,6 +172,11 @@ export class Session {
 
   /** Deliver a user message, starting or resuming the process if needed. Mid-turn sends are folded into the running turn. */
   deliver(text: string, redeliver = false): boolean {
+    if (!this.proc && this.rec.host) {
+      // The old host's state is unknown: a second host could run claude twice on one session. Keep the message queued.
+      this.deps.recheckHost(this);
+      return false;
+    }
     if (!this.proc) {
       this.retried = false;
       if (!this.launch(this.rec.started)) {

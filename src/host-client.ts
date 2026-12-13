@@ -45,7 +45,14 @@ export type HostLog = (msg: string, fields: Record<string, unknown>) => void;
 export const secretPath = (state: string, sessionId: string, gen?: string) =>
   path.join(hostsDir(state), gen ? `${sessionId}.${gen}.secret` : `${sessionId}.secret`);
 /** Seam for tests: the identity lookup killByPid uses. */
-export const probes = { lookup: lookupProcess };
+export const probes = {
+  lookup: lookupProcess,
+  /** Linux signal sender (negative pid = process group) and platform flag; seams so the Linux sequence is testable anywhere. */
+  signal: (pid: number, sig: NodeJS.Signals): void => void process.kill(pid, sig),
+  win: isWin,
+  /** Linux: how long the host gets after SIGTERM before its group is SIGKILLed. */
+  graceMs: 1000,
+};
 /** Secret files whose host is still being killed by pid: removeHostFiles must leave them until the host is gone. */
 const killing = new Set<string>();
 
@@ -189,10 +196,25 @@ export class HostProc extends EventEmitter implements Proc {
     else if (first === 'unknown')
       this.log?.('host identity unknown; not killing by pid, secret kept', { hostPid: pid });
     else {
-      killTree(pid, (m) => this.log?.(`kill of host pid ${pid} failed: ${m}`, { hostPid: pid }));
+      const fail = (m: string) => this.log?.(`kill of host pid ${pid} failed: ${m}`, { hostPid: pid });
+      // Linux: SIGTERM lets the host kill claude's process group; SIGKILL of the host's group follows if it is still there after the grace.
+      const signal = (target: number, sig: NodeJS.Signals) => {
+        try {
+          probes.signal(target, sig);
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'ESRCH') fail((e as Error).message);
+        }
+      };
+      if (probes.win) killTree(pid, fail);
+      else signal(pid, 'SIGTERM');
+      let hard = probes.win;
       for (let i = 0; i < 50 && !gone; i++) {
         await new Promise((r) => setTimeout(r, 100));
         gone = (await check()) === 'gone';
+        if (!gone && !hard && (i + 1) * 100 >= probes.graceMs) {
+          hard = true;
+          signal(-pid, 'SIGKILL');
+        }
       }
       if (!gone) this.log?.('host still running after kill; secret kept', { hostPid: pid });
     }

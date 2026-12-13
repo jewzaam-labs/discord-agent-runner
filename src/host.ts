@@ -61,6 +61,12 @@ function main(): void {
     if (!isWin) fs.rmSync(cfg.pipe, { force: true });
     process.exit(0);
   };
+  // Linux: the runner stops a host it cannot talk to with SIGTERM; claude runs in its own process group, so take it down too.
+  if (!isWin)
+    process.on('SIGTERM', () => {
+      if (claude.pid) killTree(claude.pid);
+      bye();
+    });
   const emit = (f: object) => {
     const s = JSON.stringify(f);
     if (client && !client.destroyed) {

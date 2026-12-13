@@ -1,0 +1,88 @@
+// Manager: a session whose host is recorded but not attached never gets a second host while the old one's state is unknown.
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { probes, secretPath, type Proc } from '../src/host-client.ts';
+import { Manager } from '../src/manager.ts';
+import { waitUntil } from '../testkit/harness.ts';
+
+class FakeProc extends EventEmitter {
+  host = { sessionId: 'sid', pid: 5, startTime: '1', owner: 'me', pipe: 'p' };
+  write() {}
+  kill() {}
+  detach() {}
+}
+
+function setup() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dar-mgr-'));
+  const host = { sessionId: 'sid', pid: 42, startTime: 'x', owner: 'me', pipe: path.join(dir, 'none.sock'), gen: 'g' };
+  const rec = { key: 'k1', sessionId: 'sid', model: 'sonnet', cwd: dir, appendSystemPrompt: '', started: true, host };
+  fs.writeFileSync(path.join(dir, 'sessions.json'), JSON.stringify({ version: 1, sessions: [{ ...rec, queue: [] }] }));
+  fs.mkdirSync(path.join(dir, 'hosts'));
+  fs.writeFileSync(secretPath(dir, 'sid', 'g'), 's');
+  const launches: boolean[] = [];
+  const logs: string[] = [];
+  const m = new Manager({
+    config: { cap: 5, idleMinutes: 1 },
+    store: { append: () => ({ seq: 1 }) },
+    logger: { write: (_l: string, msg: string) => void logs.push(msg), reserve: () => 1 },
+    policy: {},
+    stateDir: dir,
+    owner: 'me',
+    launch: (_s: unknown, resume: boolean) => (launches.push(resume), new FakeProc() as unknown as Proc),
+  } as unknown as ConstructorParameters<typeof Manager>[0]);
+  return { m, launches, logs, s: m.get('k1') };
+}
+
+const withLookup = async (lookup: typeof probes.lookup, fn: () => Promise<void>) => {
+  const real = probes.lookup;
+  probes.lookup = lookup;
+  try {
+    await fn();
+  } finally {
+    probes.lookup = real;
+  }
+};
+
+test('host state unknown: the message stays queued and no second host is launched', async () => {
+  const t = setup();
+  await withLookup(
+    () => Promise.reject(new Error('lookup broke')),
+    async () => {
+      assert.equal(t.m.message('k1', { text: 'hi' }), 1);
+      await waitUntil(() => t.logs.some((l) => /still unknown/.test(l)));
+      assert.deepEqual(t.launches, []);
+      assert.equal(t.s.rec.queue.length, 1);
+      assert.ok(t.s.rec.host, 'host record kept');
+    },
+  );
+});
+
+test('host now gone: the queued message launches normally', async () => {
+  const t = setup();
+  await withLookup(
+    () => Promise.resolve(null),
+    async () => {
+      t.m.message('k1', { text: 'hi' });
+      await waitUntil(() => t.launches.length === 1);
+      assert.deepEqual(t.launches, [true]);
+      assert.equal(t.s.rec.queue.length, 0);
+    },
+  );
+});
+
+test('host alive: reattach instead of launching, and the queue is delivered to it', async () => {
+  const t = setup();
+  await withLookup(
+    () => Promise.resolve({ startTime: 'x', owner: 'me' }),
+    async () => {
+      t.m.message('k1', { text: 'hi' });
+      await waitUntil(() => t.s.live && t.s.rec.queue.length === 0);
+      assert.deepEqual(t.launches, []);
+      t.s.detach();
+    },
+  );
+});

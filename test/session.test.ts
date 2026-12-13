@@ -34,6 +34,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
   const ctl = { throwLaunch: false };
   const saves: number[] = []; // queue length at each save
   let settled = 0;
+  let rechecks = 0;
   const deps: SessionDeps = {
     emit: (_k, type, fields) => void events.push({ type, ...fields }),
     launch: (_s, resume) => {
@@ -46,6 +47,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
     fail: (_s, code, detail) => void fails.push({ code, detail }),
     checkFile: (p) =>
       p.startsWith('/ok') ? { ok: true, path: p } : { ok: false, reason: 'outside the allowed roots' },
+    recheckHost: () => void rechecks++,
     settled: () => void settled++,
     save: () => void saves.push(rec.queue.length),
     log: (msg, fields, level) => void logs.push({ msg, level, ...fields }),
@@ -78,6 +80,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
     logs,
     types,
     settled: () => settled,
+    rechecks: () => rechecks,
     proc: () => procs.at(-1)!,
   };
 }
@@ -594,4 +597,13 @@ test('a reattached session that crashes before any new output is crashed, not re
   p.emit('err', 'No conversation found with session ID');
   p.emit('close', 1);
   assert.equal(t.fails[0]?.code, 'crashed');
+});
+
+test('a recorded host without a connection: deliver does not launch a second host, it asks for a recheck', () => {
+  const t = setup({ started: true, host: { sessionId: 's', pid: 1, startTime: '1', owner: 'me', pipe: 'p' } });
+  t.s.rec.queue.push({ text: 'hi' });
+  t.s.flushQueue();
+  assert.deepEqual(t.launches, []);
+  assert.equal(t.s.rec.queue.length, 1, 'message stays queued');
+  assert.equal(t.rechecks(), 1);
 });
