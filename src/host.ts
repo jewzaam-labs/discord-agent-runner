@@ -50,6 +50,7 @@ function main(): void {
   let client: net.Socket | null = null;
   let buffered: string[] = [];
   let size = 0;
+  let dropped = 0; // bytes lost from the replay buffer to the cap since the last ack
   let acked = true; // the attached runner confirmed it processed the replay
   let busy = false;
   let lastBg: string | null = null;
@@ -68,7 +69,11 @@ function main(): void {
     }
     buffered.push(s);
     size += s.length;
-    while (size > cfg.capBytes && buffered.length > 1) size -= buffered.shift()!.length;
+    while (size > cfg.capBytes && buffered.length > 1) {
+      const n = buffered.shift()!.length;
+      size -= n;
+      dropped += n;
+    }
   };
 
   // Track busy (a user message was sent and no result came yet) and the last background_tasks_changed, for the hello frame.
@@ -156,6 +161,7 @@ function main(): void {
           acked = false;
           c.write(JSON.stringify({ a: proof(secret, 'host', hostNonce, f.n, cfg.pipe) }) + '\n');
           c.write(JSON.stringify({ h: { busy, pid: process.pid, claudePid: claude.pid ?? 0, bg: lastBg } }) + '\n');
+          if (dropped) c.write(JSON.stringify({ w: `replay buffer dropped ${dropped} bytes` }) + '\n');
           for (const s of buffered) c.write(s + '\n');
           c.write(JSON.stringify({ r: 1 }) + '\n'); // the buffer is kept until the runner answers {ak:1}
           if (exited !== null) setTimeout(bye, 2000).unref();
@@ -164,6 +170,7 @@ function main(): void {
             acked = true; // shortcut: frames written live between the replay marker and the ack are dropped with it
             buffered = [];
             size = 0;
+            dropped = 0;
           }
         } else if (typeof f.i === 'string') {
           if (f.i.includes('"type":"user"')) busy = true;

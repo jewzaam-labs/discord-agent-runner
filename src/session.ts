@@ -40,6 +40,8 @@ export interface SessionView {
 
 export interface QueuedMessage {
   text: string;
+  /** Already accepted once (restart): delivering it again must not emit message.accepted. */
+  redeliver?: true;
 }
 
 /** Everything persisted about a session (sessions.json). */
@@ -167,7 +169,7 @@ export class Session {
   }
 
   /** Deliver a user message, starting or resuming the process if needed. Mid-turn sends are folded into the running turn. */
-  deliver(text: string): boolean {
+  deliver(text: string, redeliver = false): boolean {
     if (!this.proc) {
       this.retried = false;
       if (!this.launch(this.rec.started)) {
@@ -180,7 +182,7 @@ export class Session {
     this.activity();
     this.pending.push(text);
     this.write(userMessage(text));
-    this.deps.emit(this.key, 'message.accepted', { messageId: randomUUID() });
+    if (!redeliver) this.deps.emit(this.key, 'message.accepted', { messageId: randomUUID() });
     this.touch();
     return true;
   }
@@ -190,7 +192,7 @@ export class Session {
     // One at a time: a failed launch (reported by launch) leaves the rest queued instead of dropping them.
     // The item leaves the queue BEFORE deliver persists and announces, so saved state never lists a delivered message.
     for (let m = this.rec.queue.shift(); m; m = this.rec.queue.shift()) {
-      if (!this.deliver(m.text)) {
+      if (!this.deliver(m.text, m.redeliver)) {
         this.rec.queue.unshift(m);
         this.touch();
         break;
@@ -245,7 +247,7 @@ export class Session {
     this.log('restarting after model or cwd change', { model: this.rec.model, cwd: this.rec.cwd });
     const unanswered = this.pending; // teardown clears it; these still need an answer
     this.teardown(true);
-    this.rec.queue.unshift(...unanswered.map((text) => ({ text })));
+    this.rec.queue.unshift(...unanswered.map((text) => ({ text, redeliver: true as const })));
     if (this.rec.queue.length)
       this.flushQueue(); // a failed launch leaves them queued
     else if (this.rec.started && this.launch(true)) this.armIdle(); // nobody may ever message a restarted idle session
