@@ -334,10 +334,12 @@ export class Manager {
     }
     s.rec.lastUserMessageAt = new Date().toISOString();
     // A failed delivery (launch error) is queued like a message that found no slot: nothing is dropped.
-    if (!((s.live || (!s.rec.queue.length && this.slot())) && s.deliver(text))) {
+    const canTry = s.live || (!s.rec.queue.length && this.slot());
+    if (!(canTry && s.deliver(text))) {
       s.enqueue(text);
       if (!this.waiting.includes(key)) this.waiting.push(key);
-      this.settled(); // a slot may be free for a stopped session
+      // Only a message that found no slot may trigger a flush now; a launch that just failed waits for the next settle.
+      if (!canTry) this.settled();
     }
     this.save();
     return s.rec.queue.length;
