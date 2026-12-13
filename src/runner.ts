@@ -19,7 +19,7 @@ export interface Runner {
   server: http.Server;
   port: number;
   /** Stop serving and detach from the hosts; every Claude Code session keeps running. */
-  shutdown(): Promise<void>;
+  shutdown(signal?: string): Promise<void>;
 }
 
 export interface RunnerOptions {
@@ -88,7 +88,8 @@ export async function startRunner(opts: RunnerOptions = {}): Promise<Runner> {
     logger,
     server,
     port,
-    async shutdown() {
+    async shutdown(signal) {
+      logger.write('info', 'runner stopping', signal ? { signal } : {});
       clearInterval(prune);
       await manager.shutdown();
       server.closeStreams();
@@ -96,6 +97,7 @@ export async function startRunner(opts: RunnerOptions = {}): Promise<Runner> {
         server.close(() => resolve());
         server.closeAllConnections();
       });
+      logger.write('info', 'runner stopped');
     },
   };
 }

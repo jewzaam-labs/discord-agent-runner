@@ -54,6 +54,8 @@ export interface SessionRecord {
   contextPercent: number | null;
   queue: QueuedMessage[];
   host: HostRecord | null;
+  /** Cumulative cost of the current claude process, so a reattach does not report it as one turn. */
+  procCost?: number;
 }
 
 export type ErrorCode = 'spawn_failed' | 'resume_failed' | 'exited' | 'crashed';
@@ -245,10 +247,12 @@ export class Session {
 
   /** Connect to a host that survived a runner restart. */
   attach(proc: Proc): void {
+    const cost = this.rec.procCost ?? 0;
     this.rec.started = true;
     this.retried = true;
     this.resuming = true;
     this.wire(proc);
+    this.procCost = this.rec.procCost = cost; // wire() starts a new process at 0; this one is the same process
     proc.on('hello', (h: Hello) => {
       if (this.proc !== proc) return;
       this.turn = h.busy;
@@ -312,7 +316,7 @@ export class Session {
     this.rec.host = proc.host;
     this.stderr = '';
     this.bg = 0;
-    this.procCost = 0;
+    this.procCost = this.rec.procCost = 0;
     this.lines = new LineSplitter();
     proc.on('out', (d: string) => {
       if (this.proc !== proc) return;
@@ -414,7 +418,10 @@ export class Session {
     this.lastUsage = this.lastModel = null;
     const total = typeof e.total_cost_usd === 'number' ? e.total_cost_usd : 0; // cumulative per process
     const costUsd = Math.max(0, total - this.procCost);
-    this.procCost = total;
+    if (total !== this.procCost) {
+      this.procCost = this.rec.procCost = total;
+      this.deps.save();
+    }
 
     const text = interrupted ? '' : typeof e.result === 'string' && e.result.trim() ? e.result : (this.held ?? '');
     this.held = null;

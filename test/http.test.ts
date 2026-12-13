@@ -370,3 +370,35 @@ describe('shutdown', () => {
     h.runner.manager.closing = false;
   });
 });
+
+test('an oversized request body gets 413 and the connection is closed', async () => {
+  const h = await startHarness();
+  try {
+    const big = Buffer.alloc(5 * 1024 * 1024, 97);
+    const r = await new Promise<{ status: number; closed: string | undefined }>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: h.runner.port,
+          method: 'PUT',
+          path: '/v1/sessions/big',
+          headers: { authorization: `Bearer ${h.runner.token}`, 'content-length': big.length },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, closed: res.headers.connection }));
+        },
+      );
+      req.on('error', (e) => {
+        // the server may reset after the 413 while we are still writing; the response event fires first when it arrived
+        if ((e as NodeJS.ErrnoException).code !== 'ECONNRESET' && (e as NodeJS.ErrnoException).code !== 'EPIPE')
+          reject(e);
+      });
+      req.end(big);
+    });
+    assert.equal(r.status, 413);
+    assert.equal(r.closed, 'close');
+  } finally {
+    await h.cleanup();
+  }
+});
