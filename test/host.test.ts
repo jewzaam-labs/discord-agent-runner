@@ -64,7 +64,7 @@ test('the host pipe name carries 128 random bits and the host refuses a runner t
     c.on('data', (d: string) => {
       got += d;
       const n = (JSON.parse(d.split('\n')[0]!) as { n: string }).n;
-      c.write(JSON.stringify({ a: proof('not-the-secret', n, 'runner'), n: nonce() }) + '\n');
+      c.write(JSON.stringify({ a: proof('not-the-secret', 'runner', n, nonce(), host.pipe), n: nonce() }) + '\n');
     });
     c.on('close', () => resolve(got));
     c.on('error', () => {});
@@ -88,8 +88,8 @@ async function fakeHost(secret: string, hostSecret: string) {
         buf = buf.slice(i + 1);
         got.push(JSON.stringify(f));
         if (f.n) {
-          assert.equal(f.a, proof(secret, n, 'runner'));
-          c.write(JSON.stringify({ a: proof(hostSecret, f.n, 'host') }) + '\n');
+          assert.equal(f.a, proof(secret, 'runner', n, f.n, pipe));
+          c.write(JSON.stringify({ a: proof(hostSecret, 'host', n, f.n, pipe) }) + '\n');
           c.write(JSON.stringify({ o: 'from-host' }) + '\n');
         }
       }
@@ -196,8 +196,9 @@ test(
           if (!d.includes('\n')) return;
           sent = true;
           const n = (JSON.parse(d) as { n: string }).n;
+          const rn = nonce();
           d = '';
-          return void c.write(JSON.stringify({ a: proof(secret, n, 'runner'), n: nonce() }) + '\n');
+          return void c.write(JSON.stringify({ a: proof(secret, 'runner', n, rn, host.pipe), n: rn }) + '\n');
         }
         if (d.split('\n').length > 2) {
           c.destroy();
@@ -231,7 +232,7 @@ test('one chunk holding host proof, hello and more than 1 KB of replayed output 
         if (f.n)
           c.write(
             [
-              { a: proof('s4', f.n, 'host') },
+              { a: proof('s4', 'host', n, f.n, pipe) },
               { h: { busy: false, pid: 1, claudePid: 2, bg: null } },
               { o: big },
               { r: 1 },
@@ -292,7 +293,9 @@ test('the host keeps its replay buffer until the runner acknowledges it: a dropp
       const first = all.split('\n')[0]!;
       if (first.startsWith('{"n"') && !all.includes('"a"') && all.endsWith('\n') && !(c as { sent?: boolean }).sent) {
         (c as { sent?: boolean }).sent = true;
-        c.write(JSON.stringify({ a: proof('rh-secret', JSON.parse(first).n, 'runner'), n: nonce() }) + '\n');
+        const hn = (JSON.parse(first) as { n: string }).n;
+        const rn = nonce();
+        c.write(JSON.stringify({ a: proof('rh-secret', 'runner', hn, rn, pipe), n: rn }) + '\n');
         if (opts.send) c.write(JSON.stringify({ i: opts.send }) + '\n');
       }
     });

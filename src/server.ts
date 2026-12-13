@@ -4,6 +4,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import { checkBearer, type Config } from './config.ts';
 import type { Manager } from './manager.ts';
+import { isSessionKey } from './ids.ts';
 import { RunnerError } from './paths.ts';
 import type { EventStore, RunnerEvent } from './store.ts';
 
@@ -176,7 +177,7 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
     } catch {
       /* invalid below */
     }
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(key)) return send(res, 400, { error: 'invalid key' });
+    if (!isSessionKey(key)) return send(res, 400, { error: 'invalid key' });
     const body = method === 'PUT' || method === 'POST' ? await readBody(req) : undefined;
     const r = handler(key, body);
     send(res, r.status, r.body);

@@ -74,6 +74,7 @@ describe('session mapping', () => {
     );
     assert.equal((await h.api('PUT', '/v1/sessions/x1', { model: 'sonnet', cwd: path.dirname(h.root) })).status, 400);
     assert.equal((await h.api('PUT', '/v1/sessions/x1', { model: 'bad model!', cwd: h.root })).status, 400);
+    assert.equal((await h.api('PUT', '/v1/sessions/x1', { model: '--dangerous', cwd: h.root })).status, 400);
     assert.equal((await h.api('PUT', '/v1/sessions/x1', [])).status, 400);
     const q = path.join(h.tmp, 'quarantine');
     fs.mkdirSync(q, { recursive: true });
