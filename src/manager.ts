@@ -199,7 +199,18 @@ export class Manager {
       [...this.sessions.values()].map(async (s) => {
         const host = s.rec.host;
         if (!host) return;
-        const proc = await reattachHost(this.o.stateDir, host, this.o.owner, this.hostLog(s));
+        let proc: Proc | null;
+        try {
+          proc = await reattachHost(this.o.stateDir, host, this.o.owner, this.hostLog(s));
+        } catch (e) {
+          // Unknown, not gone: keep the host record; the next start (or settle) tries again.
+          this.o.logger.write('warn', 'host lookup failed; keeping the host record', {
+            key: s.key,
+            sessionId: s.rec.sessionId,
+            detail: (e as Error).message,
+          });
+          return;
+        }
         if (proc) {
           s.attach(proc);
           this.o.logger.write('info', 'reattached host', { key: s.key, sessionId: s.rec.sessionId });
