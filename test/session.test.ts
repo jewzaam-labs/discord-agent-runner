@@ -10,6 +10,7 @@ class FakeProc extends EventEmitter implements Proc {
   writes: any[] = []; // eslint-disable-line @typescript-eslint/no-explicit-any
   killed = false;
   detached = false;
+  reason?: string;
   write(s: string) {
     this.writes.push(JSON.parse(s));
   }
@@ -29,10 +30,13 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
   const procs: FakeProc[] = [];
   const launches: boolean[] = [];
   const fails: { code: ErrorCode; detail: string }[] = [];
+  const logs: { msg: string; [k: string]: unknown }[] = [];
+  const ctl = { throwLaunch: false };
   let settled = 0;
   const deps: SessionDeps = {
     emit: (_k, type, fields) => void events.push({ type, ...fields }),
     launch: (_s, resume) => {
+      if (ctl.throwLaunch) throw new Error('spawn EPERM');
       launches.push(resume);
       const p = new FakeProc();
       procs.push(p);
@@ -43,6 +47,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
       p.startsWith('/ok') ? { ok: true, path: p } : { ok: false, reason: 'outside the allowed roots' },
     settled: () => void settled++,
     save: () => {},
+    log: (msg, fields) => void logs.push({ msg, ...fields }),
     idleMs,
   };
   const rec: SessionRecord = {
@@ -61,7 +66,18 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
   };
   const s = new Session(rec, deps);
   const types = () => events.map((e) => e.type);
-  return { s, events, procs, launches, fails, types, settled: () => settled, proc: () => procs.at(-1)! };
+  return {
+    s,
+    ctl,
+    events,
+    procs,
+    launches,
+    fails,
+    logs,
+    types,
+    settled: () => settled,
+    proc: () => procs.at(-1)!,
+  };
 }
 
 const result = (o: object = {}) => ({
@@ -363,4 +379,62 @@ test('evict drops an idle process quietly', () => {
     t.events.slice(n).map((e) => e.type),
     ['session.updated'],
   );
+});
+
+test('a synchronous launch failure is spawn_failed, leaves the session stopped, and keeps the other queued messages', () => {
+  const t = setup({ queue: [{ text: 'a' }, { text: 'b' }] });
+  t.ctl.throwLaunch = true;
+  t.s.flushQueue();
+  assert.deepEqual(
+    t.fails.map((f) => f.code),
+    ['spawn_failed'],
+  );
+  assert.match(t.fails[0]!.detail, /spawn EPERM/);
+  assert.equal(t.s.live, false);
+  assert.equal(t.s.turn, false);
+  assert.deepEqual(
+    t.s.rec.queue.map((m) => m.text),
+    ['a', 'b'],
+  );
+  t.ctl.throwLaunch = false;
+  t.s.flushQueue();
+  assert.equal(t.s.rec.queue.length, 0);
+  assert.equal(t.procs.length, 1);
+});
+
+test('the close reason of a proc is part of the failure detail', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().reason = 'socket: connect ENOENT';
+  t.proc().emit('close', -1);
+  assert.match(t.fails[0]!.detail, /exit code -1 \(socket: connect ENOENT\)/);
+});
+
+test('lifecycle decisions are logged with key and sessionId: retry flag, restart, eviction, idle teardown, auto-allowed tool', async () => {
+  const t = setup({}, 20);
+  t.s.deliver('x');
+  t.proc().emit('err', 'Error: Session ID s is already in use.\n');
+  t.proc().emit('close', 1);
+  t.proc().out({
+    type: 'control_request',
+    request_id: 'r1',
+    request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'SECRET' } },
+  });
+  t.proc().out(result());
+  await new Promise((r) => setTimeout(r, 100));
+  const msgs = t.logs.map((l) => l.msg);
+  assert.ok(msgs.includes('retrying start with the other session flag'));
+  assert.equal(t.logs.find((l) => l.flag)?.flag, '--resume');
+  const perm = t.logs.find((l) => l.requestId === 'r1')!;
+  assert.deepEqual([perm.key, perm.sessionId, perm.tool_name], ['k', 's', 'Bash']);
+  assert.ok(!JSON.stringify(t.logs).includes('SECRET'));
+  assert.ok(msgs.includes('idle teardown'));
+
+  const u = setup({ started: true });
+  u.s.deliver('x');
+  u.proc().out(result());
+  u.s.restart();
+  u.s.evict();
+  assert.ok(u.logs.some((l) => l.msg.startsWith('restarting') && l.model === 'sonnet' && l.cwd === '/w'));
+  assert.ok(u.logs.some((l) => l.msg === 'evicted to free a slot' && l.key === 'k'));
 });

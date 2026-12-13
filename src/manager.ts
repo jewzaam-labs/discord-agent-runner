@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildArgs, FILE_HINT } from './claude.ts';
 import type { Config } from './config.ts';
-import { reattachHost, removeHostFiles, startHost, type Proc } from './host-client.ts';
+import { hostLogPath, reattachHost, removeHostFiles, startHost, type HostLog, type Proc } from './host-client.ts';
 import { isSessionId, isSessionKey, newSessionId } from './ids.ts';
 import type { Logger } from './log.ts';
 import { PathPolicy, RunnerError } from './paths.ts';
@@ -53,6 +53,7 @@ export class Manager {
       },
       settled: () => this.settled(),
       save: () => this.save(),
+      log: (msg, fields) => void o.logger.write('info', msg, fields),
       idleMs: o.config.idleMinutes * 60 * 1000,
     };
     try {
@@ -82,11 +83,22 @@ export class Manager {
   }
 
   save(): void {
-    const tmp = this.file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify({ sessions: [...this.sessions.values()].map((s) => s.rec) }, null, 1), {
-      mode: 0o600,
-    });
-    fs.renameSync(tmp, this.file);
+    try {
+      const tmp = this.file + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify({ sessions: [...this.sessions.values()].map((s) => s.rec) }, null, 1), {
+        mode: 0o600,
+      });
+      fs.renameSync(tmp, this.file);
+    } catch (e) {
+      this.o.logger.write('error', 'sessions.json not saved; state is kept in memory', {
+        detail: (e as Error).message,
+      });
+    }
+  }
+
+  private hostLog(s: Session): HostLog {
+    return (msg, fields) =>
+      void this.o.logger.write('warn', msg, { key: s.key, sessionId: s.rec.sessionId, ...fields });
   }
 
   private launch(s: Session, resume: boolean): Proc {
@@ -112,13 +124,25 @@ export class Manager {
       args,
       cwd: s.rec.cwd,
       env: { ...process.env },
+      log: this.hostLog(s),
     });
   }
 
   private fail(s: Session, code: ErrorCode, detail: string): void {
     const id = this.o.logger.reserve();
     const e = this.o.store.append(s.key, 'session.error', { code, logRef: String(id) });
-    this.o.logger.write('error', `session ${code}`, { key: s.key, sessionId: s.rec.sessionId, seq: e.seq, detail }, id);
+    this.o.logger.write(
+      'error',
+      `session ${code}`,
+      {
+        key: s.key,
+        sessionId: s.rec.sessionId,
+        seq: e.seq,
+        detail,
+        hostLog: hostLogPath(this.o.stateDir, s.rec.sessionId),
+      },
+      id,
+    );
   }
 
   /** Reattach to the hosts that survived a runner restart; a host that is not the one we started counts as a crashed session. */
@@ -127,7 +151,7 @@ export class Manager {
       [...this.sessions.values()].map(async (s) => {
         const host = s.rec.host;
         if (!host) return;
-        const proc = await reattachHost(this.o.stateDir, host, this.o.owner);
+        const proc = await reattachHost(this.o.stateDir, host, this.o.owner, this.hostLog(s));
         if (proc) {
           s.attach(proc);
           this.o.logger.write('info', 'reattached host', { key: s.key, sessionId: s.rec.sessionId });
@@ -332,6 +356,7 @@ export class Manager {
     this.sessions.delete(key);
     this.waiting = this.waiting.filter((k) => k !== key);
     removeHostFiles(this.o.stateDir, s.rec.sessionId);
+    fs.rmSync(hostLogPath(this.o.stateDir, s.rec.sessionId), { force: true });
     this.save();
   }
 

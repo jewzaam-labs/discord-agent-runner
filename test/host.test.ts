@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
+import { secretPath as hostFile } from '../src/host-client.ts';
 import { killTree } from '../src/platform.ts';
 import { newSession, sleep, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
 
@@ -82,6 +83,44 @@ test('a host that is not the process we started is a crashed session', async () 
   const err = await sse.waitFor((e) => e.key === 'r2' && e.type === 'session.error');
   assert.equal(err.code, 'crashed');
   sse.close();
+  killTree(host.pid);
+  await sleep(300);
+});
+
+test('unauthenticated connections cannot lock the host out: the oldest is dropped, a real runner still gets in', async () => {
+  await newSession(h, 'r3');
+  await h.api('POST', '/v1/sessions/r3/messages', { text: 'hi' });
+  await waitUntil(async () => !!saved().find((s) => s.key === 'r3')?.host?.startTime);
+  const host = saved().find((s) => s.key === 'r3')!.host!;
+  const idle: net.Socket[] = [];
+  const closedFlags: boolean[] = [];
+  for (let i = 0; i < 6; i++) {
+    const c = net.connect(host.pipe);
+    c.on('error', () => {});
+    c.on('close', () => (closedFlags[i] = true));
+    idle.push(c);
+    await sleep(60);
+  }
+  await waitUntil(() => closedFlags[0] === true);
+  assert.equal(closedFlags[5], undefined, 'the newest idle connection is still open');
+  const sessionId = (await h.api('GET', '/v1/sessions/r3')).json.sessionId as string;
+  const proof = fs.readFileSync(hostFile(h.stateDir, sessionId), 'utf8').trim();
+  const got = await new Promise<string>((resolve) => {
+    const c = net.connect(host.pipe);
+    let d = '';
+    c.setEncoding('utf8');
+    c.on('connect', () => c.write(JSON.stringify({ a: proof }) + '\n'));
+    c.on('data', (x: string) => {
+      d += x;
+      if (d.includes('\n')) {
+        c.destroy();
+        resolve(d);
+      }
+    });
+    c.on('error', () => resolve(d));
+  });
+  assert.match(got, /"h":\{/);
+  for (const c of idle) c.destroy();
   killTree(host.pid);
   await sleep(300);
 });

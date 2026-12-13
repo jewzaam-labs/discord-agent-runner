@@ -96,3 +96,9 @@ test('parseAcl lists the principals of an ACL listing', () => {
     'C:\\x\\token DOMAIN\\me:(F)\n              NT AUTHORITY\\SYSTEM:(I)(F)\n\nSuccessfully processed 1 files; Failed processing 0 files\n';
   assert.deepEqual(parseAcl(out, 'C:\\x\\token'), ['DOMAIN\\me', 'NT AUTHORITY\\SYSTEM']);
 });
+
+test('tlsCert without tlsKey (or the reverse) is refused even on loopback', () => {
+  assert.throws(() => parseConfig({ tlsCert: 'cert-a' }), /tlsCert and tlsKey must be set together/);
+  assert.throws(() => parseConfig({ tlsKey: 'key-a' }), /tlsCert and tlsKey must be set together/);
+  assert.equal(parseConfig({ tlsCert: 'cert-a', tlsKey: 'key-a' }).tlsKey, 'key-a');
+});

@@ -2,7 +2,7 @@
 // Usage: node host.ts <cfg.json>   cfg: { file, args, cwd, pipe, secretFile, capBytes }
 // The runner talks to us over a named pipe (Windows) or Unix socket in an owner-only folder (Linux), newline-delimited JSON:
 //   runner -> host: {a:secret} first frame, mandatory | {i:str} write to claude stdin | {k:1} kill claude and exit
-//   host -> runner: {h:{busy,pid,claudePid,bg}} hello | {o:str} claude stdout | {e:str} claude stderr | {x:code} claude exited
+//   host -> runner: {h:{busy,pid,claudePid,bg}} hello | {o:str} claude stdout | {e:str} claude stderr | {w:str} host problem | {x:code} claude exited
 // While no runner is connected, output is buffered (capped, oldest dropped) and replayed on the next connect.
 import { spawn } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -13,7 +13,7 @@ import { isWin, killTree } from './platform.ts';
 const GRACE_MS = 60 * 60 * 1000; // claude gone and nobody collected the exit: leave after this
 const AUTH_MS = 5000;
 const PREAUTH_MAX_BYTES = 1024; // the auth frame is about 60 bytes
-const PREAUTH_MAX_SOCKETS = 4;
+const PREAUTH_MAX_SOCKETS = 4; // when full, the oldest unauthenticated socket is dropped: strangers must not lock the runner out
 const digest = (s: string) => createHash('sha256').update(s).digest();
 
 interface HostConfig {
@@ -24,6 +24,12 @@ interface HostConfig {
   secretFile: string;
   capBytes: number;
 }
+
+// Fatal exits leave one line in the host's log file (stderr goes there, see startHost).
+const die = (msg: string): never => {
+  process.stderr.write(`${new Date().toISOString()} host ${process.pid}: ${msg}\n`);
+  process.exit(1);
+};
 
 function main(): void {
   const cfgFile = process.argv[2] ?? '';
@@ -85,7 +91,7 @@ function main(): void {
   claude.stdin.on('error', () => {});
   claude.on('error', (e) => {
     exited = -1;
-    emit({ e: String(e.message) });
+    emit({ w: `claude failed to start: ${e.message}` });
     emit({ x: -1 });
     setTimeout(bye, GRACE_MS).unref();
   });
@@ -95,17 +101,13 @@ function main(): void {
     setTimeout(bye, client ? 2000 : GRACE_MS).unref();
   });
 
-  let unauthed = 0;
+  const unauthed = new Set<net.Socket>(); // insertion order = age
   const server = net.createServer((c) => {
     let authed = false;
     let buf = '';
-    if (unauthed >= PREAUTH_MAX_SOCKETS) return void c.destroy();
-    unauthed++;
-    let counted = true;
-    const settle = () => {
-      if (counted) unauthed--;
-      counted = false;
-    };
+    if (unauthed.size >= PREAUTH_MAX_SOCKETS) unauthed.values().next().value?.destroy();
+    unauthed.add(c);
+    const settle = () => unauthed.delete(c);
     c.setEncoding('utf8');
     const deadline = setTimeout(() => !authed && c.destroy(), AUTH_MS);
     c.on('error', () => {});
@@ -143,13 +145,13 @@ function main(): void {
           if (f.i.includes('"type":"user"')) busy = true;
           claude.stdin.write(f.i);
         } else if (f.k) {
-          if (claude.pid) killTree(claude.pid, (m) => emit({ e: `kill of claude pid ${claude.pid} failed: ${m}` }));
+          if (claude.pid) killTree(claude.pid, (m) => emit({ w: `kill of claude pid ${claude.pid} failed: ${m}` }));
           setTimeout(bye, 1000).unref();
         }
       }
     });
   });
-  server.on('error', () => process.exit(1));
+  server.on('error', (e) => die(`pipe server error: ${e.message}`));
   server.listen(cfg.pipe, () => {
     if (!isWin) fs.chmodSync(cfg.pipe, 0o600);
   });

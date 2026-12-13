@@ -113,3 +113,22 @@ test('the log has a monotonic logId that continues after a restart, with key, se
   );
   assert.deepEqual([lines[1].key, lines[1].sessionId, lines[1].seq], ['k', 's', 7]);
 });
+
+test('a failing append or prune is logged and the in-memory buffer stays authoritative', () => {
+  const d = dir();
+  fs.mkdirSync(path.join(d, 'events.jsonl')); // appending to / replacing a directory fails
+  const l = new Logger(d, true);
+  let now = Date.now();
+  const s = new EventStore(d, () => now, l);
+  const e = s.append('k', 'x');
+  assert.deepEqual(
+    s.replay(0)?.map((v) => v.seq),
+    [e.seq],
+  );
+  now += 8 * 24 * HOUR;
+  s.prune();
+  assert.equal(s.events.length, 0);
+  const log = fs.readFileSync(path.join(d, 'runner.log'), 'utf8');
+  assert.match(log, /event not persisted/);
+  assert.match(log, /event file prune failed/);
+});
