@@ -84,23 +84,30 @@ export interface ProcInfo {
 }
 
 /** Identity of a process (start time and owner), or null when it does not exist. Used to verify a session host before reattaching. */
-export async function processInfo(pid: number): Promise<ProcInfo | null> {
+export const processInfo = (pid: number): Promise<ProcInfo | null> => lookupProcess(pid).catch(() => null);
+
+/** Like processInfo, but null means the pid is confirmed absent; a failed lookup throws. */
+export async function lookupProcess(pid: number): Promise<ProcInfo | null> {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (!isWin) {
     try {
       const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
       const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
       return { startTime: fields[19] ?? '', owner: String(fs.statSync(`/proc/${pid}`).uid) };
-    } catch {
-      return null;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw e;
     }
   }
   const script =
     `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if (-not $p) { exit 3 }; ` +
     `$o = Invoke-CimMethod -InputObject $p -MethodName GetOwner; [string]$p.CreationDate.ToFileTimeUtc() + '|' + $o.Domain + '\\' + $o.User`;
-  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
+  // PowerShell start-up can take tens of seconds on a loaded machine: allow 45 s.
+  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 45000);
+  if (r.code === 3) return null; // the script's "no such process"
   const [startTime, owner] = r.stdout.trim().split('|');
-  return r.code === 0 && startTime && owner ? { startTime, owner: owner.toLowerCase() } : null;
+  if (r.code !== 0 || !startTime || !owner) throw new Error(`process lookup failed (exit ${r.code})`);
+  return { startTime, owner: owner.toLowerCase() };
 }
 
 /** Kill a process tree. `onFail` hears about a kill that did not succeed (the process may still run); a process already gone is not a failure. */

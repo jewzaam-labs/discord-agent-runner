@@ -297,6 +297,24 @@ describe('turns', () => {
     sse.close();
   });
 
+  test('runner.log caps claude stderr at 500 characters; the full tail goes to the host log only', async () => {
+    const sse = h.sse();
+    await newSession(h, 't11b');
+    process.env.FAKE_BOOM = 'e'.repeat(2000);
+    await say('t11b', 'hi');
+    const err = await sse.waitFor((e) => e.key === 't11b' && e.type === 'session.error');
+    delete process.env.FAKE_BOOM;
+    sse.close();
+    const entry = fs
+      .readFileSync(path.join(h.stateDir, 'runner.log'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l))
+      .find((l) => String(l.logId) === err.logRef);
+    assert.equal(entry.detail.length, 500);
+    assert.match(fs.readFileSync(entry.hostLog, 'utf8'), /e{2000}/);
+  });
+
   test('DELETE forgets the mapping (idempotent)', async () => {
     await newSession(h, 'del1');
     await say('del1', 'hi');

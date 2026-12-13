@@ -31,7 +31,7 @@ const fail = (msg: string): never => {
   process.stderr.write(msg + '\n');
   process.exit(1);
 };
-if (process.env.FAKE_BOOM) fail('boom');
+if (process.env.FAKE_BOOM) fail(process.env.FAKE_BOOM === '1' ? 'boom' : process.env.FAKE_BOOM);
 if (!resume && fs.existsSync(stateFile)) fail('Error: Session ID ' + sid + ' is already in use.');
 let transcript: [string, string][] = [];
 if (resume) {

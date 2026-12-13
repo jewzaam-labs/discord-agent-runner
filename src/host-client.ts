@@ -7,7 +7,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nonce, proof, sameProof } from './handshake.ts';
-import { isWin, killTree, processInfo } from './platform.ts';
+import { isWin, killTree, lookupProcess, processInfo } from './platform.ts';
 
 export interface HostRecord {
   sessionId: string;
@@ -15,6 +15,8 @@ export interface HostRecord {
   startTime: string | null;
   owner: string | null;
   pipe: string;
+  /** Unique per host start; names its secret and cfg files. Absent in records from before it existed. */
+  gen?: string;
 }
 
 export interface Hello {
@@ -40,7 +42,10 @@ const HOST_SCRIPT = fileURLToPath(new URL('./host.ts', import.meta.url));
 export const hostsDir = (state: string) => path.join(state, 'hosts');
 export const hostLogPath = (state: string, sessionId: string) => path.join(hostsDir(state), `${sessionId}.log`);
 export type HostLog = (msg: string, fields: Record<string, unknown>) => void;
-export const secretPath = (state: string, sessionId: string) => path.join(hostsDir(state), `${sessionId}.secret`);
+export const secretPath = (state: string, sessionId: string, gen?: string) =>
+  path.join(hostsDir(state), gen ? `${sessionId}.${gen}.secret` : `${sessionId}.secret`);
+/** Seam for tests: the identity lookup killByPid uses. */
+export const probes = { lookup: lookupProcess };
 /** Secret files whose host is still being killed by pid: removeHostFiles must leave them until the host is gone. */
 const killing = new Set<string>();
 
@@ -159,25 +164,35 @@ export class HostProc extends EventEmitter implements Proc {
     this.conn?.destroy();
     void this.killByPid();
   }
-  /** Kill the host tree if the pid is still the host we recorded; the secret goes only once it is gone or the pid is not ours. */
+  /** Kill the host tree if the pid is still the host we recorded; the secret goes only once it is confirmed gone or the pid is not ours. */
   private async killByPid() {
-    const secret = this.stateDir ? secretPath(this.stateDir, this.host.sessionId) : null;
+    const secret = this.stateDir ? secretPath(this.stateDir, this.host.sessionId, this.host.gen) : null;
     if (secret) killing.add(secret); // stays set unless the host is confirmed gone
     await this.ready?.catch(() => {});
     const { pid, startTime, owner } = this.host;
-    const same = async () => {
-      const i = await processInfo(pid).catch(() => null);
-      return !!i && !!startTime && i.startTime === startTime && i.owner === owner;
+    // 'unknown' (failed lookup, or no recorded identity for a live pid) is never treated as gone.
+    const check = async (): Promise<'same' | 'gone' | 'unknown'> => {
+      let i;
+      try {
+        i = await probes.lookup(pid);
+      } catch (e) {
+        this.log?.('host identity lookup failed', { hostPid: pid, detail: String((e as Error)?.message ?? e) });
+        return 'unknown';
+      }
+      if (!i) return 'gone';
+      if (!startTime) return 'unknown';
+      return i.startTime === startTime && i.owner === owner ? 'same' : 'gone';
     };
     let gone = false;
-    if (!(await same())) {
-      gone = !!startTime || !(await processInfo(pid).catch(() => null)); // no recorded identity: only "no such pid" counts
-      if (!gone) this.log?.('host identity unknown; not killing by pid, secret kept', { hostPid: pid });
-    } else {
+    const first = await check();
+    if (first === 'gone') gone = true;
+    else if (first === 'unknown')
+      this.log?.('host identity unknown; not killing by pid, secret kept', { hostPid: pid });
+    else {
       killTree(pid, (m) => this.log?.(`kill of host pid ${pid} failed: ${m}`, { hostPid: pid }));
       for (let i = 0; i < 50 && !gone; i++) {
         await new Promise((r) => setTimeout(r, 100));
-        gone = !(await same());
+        gone = (await check()) === 'gone';
       }
       if (!gone) this.log?.('host still running after kill; secret kept', { hostPid: pid });
     }
@@ -210,10 +225,11 @@ export function startHost(o: StartOptions): Proc {
   const dir = hostsDir(o.stateDir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const secret = randomBytes(32).toString('base64url');
-  fs.writeFileSync(secretPath(o.stateDir, o.sessionId), secret, { mode: 0o600 });
+  const gen = randomBytes(8).toString('hex');
+  const secretFile = secretPath(o.stateDir, o.sessionId, gen);
+  fs.writeFileSync(secretFile, secret, { mode: 0o600 });
   const pipe = endpoint(o.stateDir, o.sessionId);
-  const cfg = path.join(dir, `${o.sessionId}.cfg.json`);
-  const secretFile = secretPath(o.stateDir, o.sessionId);
+  const cfg = path.join(dir, `${o.sessionId}.${gen}.cfg.json`);
   fs.writeFileSync(
     cfg,
     JSON.stringify({
@@ -240,7 +256,7 @@ export function startHost(o: StartOptions): Proc {
     fs.closeSync(logFd);
   }
   child.unref();
-  const host: HostRecord = { sessionId: o.sessionId, pid: child.pid ?? 0, startTime: null, owner: null, pipe };
+  const host: HostRecord = { sessionId: o.sessionId, pid: child.pid ?? 0, startTime: null, owner: null, pipe, gen };
   const proc = new HostProc(host, secret, 10000, o.log, o.stateDir);
   child.on('error', (e) => {
     proc.note(`host spawn: ${e.message}`);
@@ -280,14 +296,21 @@ export async function reattachHost(
   if (info.owner !== me.toLowerCase()) return refuse('owner mismatch');
   let secret: string;
   try {
-    secret = fs.readFileSync(secretPath(stateDir, host.sessionId), 'utf8').trim();
+    secret = fs.readFileSync(secretPath(stateDir, host.sessionId, host.gen), 'utf8').trim();
   } catch {
     return refuse('secret file missing');
   }
   return new HostProc(host, secret, 3000, log, stateDir);
 }
 
-export function removeHostFiles(stateDir: string, sessionId: string): void {
-  const f = secretPath(stateDir, sessionId);
-  if (!killing.has(f)) fs.rmSync(f, { force: true });
+/** Remove the secrets of a session's hosts (one generation, or all when `gen` is omitted) except those still being killed. */
+export function removeHostFiles(stateDir: string, sessionId: string, gen?: string): void {
+  const all = () => (fs.existsSync(hostsDir(stateDir)) ? fs.readdirSync(hostsDir(stateDir)) : []);
+  const names = gen
+    ? [path.basename(secretPath(stateDir, sessionId, gen))]
+    : all().filter((n) => n === `${sessionId}.secret` || (n.startsWith(`${sessionId}.`) && n.endsWith('.secret')));
+  for (const n of names) {
+    const f = path.join(hostsDir(stateDir), n);
+    if (!killing.has(f)) fs.rmSync(f, { force: true });
+  }
 }
