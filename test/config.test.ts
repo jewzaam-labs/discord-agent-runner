@@ -89,6 +89,7 @@ test('checkBearer compares the whole token', () => {
   assert.ok(checkBearer('Bearer abc', 'abc'));
   assert.ok(!checkBearer('Bearer abd', 'abc'));
   assert.ok(!checkBearer('Bearer abc ', 'abc'));
+  assert.ok(checkBearer('bearer abc', 'abc'), 'the auth scheme is case-insensitive');
   assert.ok(!checkBearer('abc', 'abc'));
   assert.ok(!checkBearer(undefined, 'abc'));
   assert.ok(!checkBearer('Bearer ', 'abc'));

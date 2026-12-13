@@ -118,6 +118,6 @@ const digest = (s: string) => createHash('sha256').update(s).digest();
 
 /** Constant-time check of an `Authorization: Bearer` header against the token. */
 export function checkBearer(header: string | undefined, token: string): boolean {
-  const m = /^Bearer (.+)$/.exec(header ?? '');
+  const m = /^Bearer +(\S+)$/i.exec(header ?? '');
   return !!m?.[1] && timingSafeEqual(digest(m[1]), digest(token));
 }
