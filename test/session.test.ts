@@ -500,3 +500,30 @@ test('attach keeps the per-process cost baseline: the first result after a reatt
   assert.equal(u.events.find((e) => e.type === 'turn.finished')?.costUsd, 0.5);
   assert.equal(u.s.rec.procCost, 2.5);
 });
+
+test('an open question is persisted, restored by attach, and /answer works after a runner restart', () => {
+  const t = setup();
+  t.s.deliver('ask');
+  const requestId = 'q1';
+  t.proc().out({
+    type: 'control_request',
+    request_id: requestId,
+    request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: 'Q' }] } },
+  });
+  assert.equal(t.s.rec.ask?.question.requestId, requestId);
+  const u = setup(JSON.parse(JSON.stringify(t.s.rec))); // persisted, then loaded by the new runner
+  const p = new FakeProc();
+  u.s.attach(p);
+  p.emit('hello', { busy: true, pid: 9, claudePid: 10 });
+  assert.equal(u.s.view().question?.requestId, requestId);
+  assert.equal(u.s.state, 'running');
+  p.out({
+    type: 'control_request',
+    request_id: requestId,
+    request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: 'Q' }] } },
+  }); // replayed by the host: no second question.asked
+  assert.equal(u.events.filter((e) => e.type === 'question.asked').length, 0);
+  assert.equal(u.s.answer(requestId, { Q: 'a' }), true);
+  assert.equal(u.s.rec.ask, undefined, 'cleared once answered');
+  assert.equal(u.s.view().question, null);
+});

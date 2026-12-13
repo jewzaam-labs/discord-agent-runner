@@ -6,7 +6,7 @@ import { loadConfig, loadToken, type Config } from './config.ts';
 import { Logger } from './log.ts';
 import { Manager } from './manager.ts';
 import { PathPolicy } from './paths.ts';
-import { configDir, ensureOwnerDir, processInfo, stateDir } from './platform.ts';
+import { assertOwnerOnly, configDir, ensureOwnerDir, processInfo, stateDir } from './platform.ts';
 import { createRunnerServer } from './server.ts';
 import { EventStore } from './store.ts';
 
@@ -46,6 +46,7 @@ export async function startRunner(opts: RunnerOptions = {}): Promise<Runner> {
   const sdir = opts.stateDir ?? stateDir();
   const config = await loadConfig(cdir);
   const token = await loadToken(cdir);
+  if (config.tlsKey) await assertOwnerOnly(config.tlsKey); // a readable private key defeats TLS: refuse to start
   await ensureOwnerDir(sdir);
   const policy = new PathPolicy(config.allowedRoots, config.quarantine);
   const logger = new Logger(sdir, opts.quiet);

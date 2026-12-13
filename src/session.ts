@@ -56,6 +56,8 @@ export interface SessionRecord {
   host: HostRecord | null;
   /** Cumulative cost of the current claude process, so a reattach does not report it as one turn. */
   procCost?: number;
+  /** The open AskUserQuestion with the tool input needed to answer it: survives a runner restart (the host's replay buffer may be acked). */
+  ask?: { question: Question; input: Msg };
 }
 
 export type ErrorCode = 'spawn_failed' | 'resume_failed' | 'exited' | 'crashed';
@@ -205,12 +207,20 @@ export class Session {
   answer(requestId: string, answers: Record<string, string>): boolean {
     const input = this.asks.get(requestId);
     if (!input || this.question?.requestId !== requestId) return false;
-    this.asks.delete(requestId);
-    this.question = null;
+    this.setAsk(null);
     this.write(answerResponse(requestId, input.questions, answers));
     this.deps.emit(this.key, 'question.cleared', { requestId, answered: true });
     this.touch();
     return true;
+  }
+
+  /** Track (or clear) the open question in memory and in the persisted record. */
+  private setAsk(q: Question | null, input?: Msg) {
+    this.question = q;
+    this.asks.clear();
+    if (q && input) this.asks.set(q.requestId, input);
+    if (q && input) this.rec.ask = { question: q, input };
+    else delete this.rec.ask;
   }
 
   /** End the process; the next message resumes the session. */
@@ -252,11 +262,13 @@ export class Session {
   /** Connect to a host that survived a runner restart. */
   attach(proc: Proc): void {
     const cost = this.rec.procCost ?? 0;
+    const rec0 = this.rec.ask;
     this.rec.started = true;
     this.retried = true;
     this.resuming = true;
     this.wire(proc);
     this.procCost = this.rec.procCost = cost; // wire() starts a new process at 0; this one is the same process
+    if (rec0) this.setAsk(rec0.question, rec0.input);
     proc.on('hello', (h: Hello) => {
       if (this.proc !== proc) return;
       this.turn = h.busy;
@@ -285,8 +297,7 @@ export class Session {
         this.deps.emit(this.key, 'question.cleared', { requestId: this.question.requestId, answered: false });
       if (this.turn) this.deps.emit(this.key, 'turn.finished', { result: 'interrupted' });
     }
-    this.question = null;
-    this.asks.clear();
+    this.setAsk(null);
     this.turn = false;
     this.bg = 0;
     this.interrupting = false;
@@ -398,9 +409,9 @@ export class Session {
     const req = e.request;
     const q = req.tool_name === 'AskUserQuestion' ? toQuestion(id, req.input) : null;
     if (q) {
-      this.asks.set(id, req.input);
-      this.question = q;
-      this.deps.emit(this.key, 'question.asked', { question: q });
+      const again = this.question?.requestId === id; // replayed by the host after a reattach
+      this.setAsk(q, req.input);
+      if (!again) this.deps.emit(this.key, 'question.asked', { question: q });
       this.touch();
     } else {
       // The API has no approval channel: other tool requests are allowed; the deployment limits tools with the configured launch flags.
@@ -431,8 +442,7 @@ export class Session {
     this.held = null;
     if (this.question)
       this.deps.emit(this.key, 'question.cleared', { requestId: this.question.requestId, answered: false });
-    this.question = null;
-    this.asks.clear();
+    this.setAsk(null);
     if (!isError && !interrupted) this.rec.started = true; // only a finished turn is certainly persisted
     this.turn = false;
 
