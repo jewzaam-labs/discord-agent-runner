@@ -270,7 +270,10 @@ export class Manager {
         throw new RunnerError(409, 'sessionId of a mapped key cannot change');
       const changed = existing.rec.model !== model || existing.rec.cwd !== cwd;
       Object.assign(existing.rec, { model, cwd, appendSystemPrompt: prompt });
-      if (changed) existing.restart();
+      if (changed) {
+        existing.restart();
+        if (existing.rec.queue.length && !existing.live && !this.waiting.includes(key)) this.waiting.unshift(key);
+      }
       existing.touch();
       this.save();
       return { session: existing, created: false };

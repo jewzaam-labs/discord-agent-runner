@@ -46,6 +46,7 @@ function main(): void {
   let client: net.Socket | null = null;
   let buffered: string[] = [];
   let size = 0;
+  let acked = true; // the attached runner confirmed it processed the replay
   let busy = false;
   let lastBg: string | null = null;
   let exited: number | null = null;
@@ -57,7 +58,10 @@ function main(): void {
   };
   const emit = (f: object) => {
     const s = JSON.stringify(f);
-    if (client && !client.destroyed) return void client.write(s + '\n');
+    if (client && !client.destroyed) {
+      client.write(s + '\n');
+      if (acked) return; // else keep it too until the runner confirms the replay
+    }
     buffered.push(s);
     size += s.length;
     while (size > cfg.capBytes && buffered.length > 1) size -= buffered.shift()!.length;
@@ -120,12 +124,11 @@ function main(): void {
     });
     c.on('data', (d: string) => {
       buf += d;
-      if (!authed && buf.length > PREAUTH_MAX_BYTES) return void c.destroy();
       let i: number;
       while ((i = buf.indexOf('\n')) >= 0) {
         const l = buf.slice(0, i);
         buf = buf.slice(i + 1);
-        let f: { a?: string; n?: string; i?: string; k?: number };
+        let f: { a?: string; n?: string; i?: string; k?: number; ak?: number };
         try {
           f = JSON.parse(l);
         } catch {
@@ -138,12 +141,18 @@ function main(): void {
           clearTimeout(deadline);
           if (client) client.destroy(); // newest runner wins
           client = c;
+          acked = false;
           c.write(JSON.stringify({ a: proof(secret, f.n, 'host') }) + '\n');
           c.write(JSON.stringify({ h: { busy, pid: process.pid, claudePid: claude.pid ?? 0, bg: lastBg } }) + '\n');
           for (const s of buffered) c.write(s + '\n');
-          buffered = [];
-          size = 0;
+          c.write(JSON.stringify({ r: 1 }) + '\n'); // the buffer is kept until the runner answers {ak:1}
           if (exited !== null) setTimeout(bye, 2000).unref();
+        } else if (f.ak) {
+          if (client === c) {
+            acked = true; // shortcut: frames written live between the replay marker and the ack are dropped with it
+            buffered = [];
+            size = 0;
+          }
         } else if (typeof f.i === 'string') {
           if (f.i.includes('"type":"user"')) busy = true;
           claude.stdin.write(f.i);
@@ -152,6 +161,7 @@ function main(): void {
           setTimeout(bye, 1000).unref();
         }
       }
+      if (!authed && buf.length > PREAUTH_MAX_BYTES) c.destroy(); // unparsed leftover only
     });
   });
   server.on('error', (e) => die(`pipe server error: ${e.message}`));

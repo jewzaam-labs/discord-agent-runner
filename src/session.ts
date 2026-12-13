@@ -232,8 +232,12 @@ export class Session {
   restart(): void {
     if (!this.proc) return;
     this.log('restarting after model or cwd change', { model: this.rec.model, cwd: this.rec.cwd });
+    const unanswered = this.pending; // teardown clears it; these still need an answer
     this.teardown(true);
-    if (this.rec.started) this.launch(true);
+    this.rec.queue.unshift(...unanswered.map((text) => ({ text })));
+    if (this.rec.queue.length)
+      this.flushQueue(); // a failed launch leaves them queued
+    else if (this.rec.started) this.launch(true);
     this.touch();
   }
 

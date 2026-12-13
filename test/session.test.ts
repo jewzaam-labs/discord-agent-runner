@@ -347,7 +347,32 @@ test('restart (model or cwd change): a live session is relaunched with --resume,
   const u = setup();
   u.s.deliver('x');
   u.s.restart();
-  assert.equal(u.s.live, false);
+  assert.equal(u.s.live, true, 'the unanswered text is relaunched, not dropped');
+  assert.deepEqual(u.launches, [false, false]);
+});
+
+test('restart keeps unanswered messages: they go back to the head of the queue and run after the relaunch', () => {
+  const t = setup({ started: true });
+  t.s.deliver('one');
+  t.s.deliver('two');
+  t.s.restart();
+  assert.deepEqual(t.launches, [true, true]);
+  assert.equal(t.s.rec.queue.length, 0, 'delivered again to the new process');
+  assert.deepEqual(
+    t.proc().writes.map((w) => w.message.content),
+    ['one', 'two'],
+  );
+
+  const f = setup({ started: true });
+  f.s.deliver('one');
+  f.ctl.throwLaunch = true;
+  f.s.restart();
+  assert.deepEqual(
+    f.s.rec.queue.map((m) => m.text),
+    ['one'],
+    'a failed relaunch leaves it queued',
+  );
+  assert.equal(f.s.state, 'pending');
 });
 
 test('attach: a busy host means a turn is running; a replayed result finishes it', () => {

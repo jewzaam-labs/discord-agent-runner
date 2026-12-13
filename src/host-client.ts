@@ -76,12 +76,11 @@ export class HostProc extends EventEmitter implements Proc {
       s.on('connect', () => (up = true));
       s.on('data', (d: string) => {
         buf += d;
-        if (stage !== 'ok' && buf.length > 1024) return void s.destroy(); // handshake frames are about 100 bytes
         let i: number;
         while ((i = buf.indexOf('\n')) >= 0) {
           const l = buf.slice(0, i);
           buf = buf.slice(i + 1);
-          let f: { n?: string; a?: string; h?: Hello; o?: string; e?: string; w?: string; x?: number };
+          let f: { n?: string; a?: string; h?: Hello; o?: string; e?: string; w?: string; x?: number; r?: number };
           try {
             f = JSON.parse(l);
           } catch {
@@ -110,7 +109,10 @@ export class HostProc extends EventEmitter implements Proc {
             this.log?.(`host reported: ${f.w}`, { hostPid: host.pid });
             this.emit('err', f.w + '\n');
           } else if (f.x != null) this.finish(f.x);
+          else if (f.r) s.write(JSON.stringify({ ak: 1 }) + '\n'); // replay complete: the host may drop its buffer
         }
+        // Cap only what is left unparsed before the handshake completes (frames are about 100 bytes); replay after it is unbounded.
+        if (stage !== 'ok' && buf.length > 1024) s.destroy();
       });
       s.on('error', (e) => this.note(`socket: ${e.message}`));
       s.on('close', () => {
