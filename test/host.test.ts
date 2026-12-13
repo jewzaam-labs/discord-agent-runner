@@ -9,7 +9,14 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { userMessage } from '../src/claude.ts';
 import { nonce, proof } from '../src/handshake.ts';
-import { HostProc, probes, removeHostFiles, secretPath as hostFile } from '../src/host-client.ts';
+import {
+  HostProc,
+  LookupFailed,
+  probes,
+  reattachHost,
+  removeHostFiles,
+  secretPath as hostFile,
+} from '../src/host-client.ts';
 import { isWin, processInfo } from '../src/platform.ts';
 import { killTree } from '../src/platform.ts';
 import { FAKE, newSession, sleep, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
@@ -581,5 +588,22 @@ test('the host reports bytes dropped from the replay buffer by the cap, before t
     assert.ok(w < all.indexOf('"r":1'), 'before the replay marker');
   } finally {
     child.kill();
+  }
+});
+
+test('reattach retries a failing lookup 3 times, then throws instead of declaring the host gone', async () => {
+  const real = probes.lookup;
+  const host = { sessionId: 'sk', pid: 1, startTime: 'x', gen: 'g' } as unknown as Parameters<typeof reattachHost>[1];
+  try {
+    let calls = 0;
+    probes.lookup = () => (++calls, Promise.reject(new Error('lookup broke')));
+    await assert.rejects(reattachHost(h.tmp, host, 'me'), LookupFailed);
+    assert.equal(calls, 3);
+    calls = 0;
+    probes.lookup = () => (++calls < 3 ? Promise.reject(new Error('flaky')) : Promise.resolve(null));
+    assert.equal(await reattachHost(h.tmp, host, 'me'), null); // absent: refused, not thrown
+    assert.equal(calls, 3);
+  } finally {
+    probes.lookup = real;
   }
 });

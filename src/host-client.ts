@@ -278,14 +278,28 @@ export function startHost(o: StartOptions): Proc {
   return proc;
 }
 
-/** Reattach to a host that survived a runner restart. Returns null when the host is not the process we started or is not ours. */
+/** Thrown by reattachHost when the process lookup itself keeps failing: the host may still be alive, so nothing is concluded. */
+export class LookupFailed extends Error {}
+
+/**
+ * Reattach to a host that survived a runner restart. Returns null when the host is not the process we started or is not ours.
+ * Throws LookupFailed when the identity lookup fails 3 times (the caller keeps the host record).
+ */
 export async function reattachHost(
   stateDir: string,
   host: HostRecord,
   me: string,
   log?: HostLog,
 ): Promise<Proc | null> {
-  const info = await processInfo(host.pid);
+  let info: Awaited<ReturnType<typeof probes.lookup>> = null;
+  for (let i = 1; ; i++) {
+    try {
+      info = await probes.lookup(host.pid);
+      break;
+    } catch (e) {
+      if (i >= 3) throw new LookupFailed(String((e as Error)?.message ?? e));
+    }
+  }
   const refuse = (check: string): null => {
     log?.('reattach refused', { hostPid: host.pid, check });
     return null;

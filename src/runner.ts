@@ -50,7 +50,9 @@ export async function startRunner(opts: RunnerOptions = {}): Promise<Runner> {
   const config = await loadConfig(cdir);
   const token = await loadToken(cdir);
   if (config.tlsKey) await assertOwnerOnly(config.tlsKey); // a readable private key defeats TLS: refuse to start
-  const policy = new PathPolicy(config.allowedRoots, config.quarantine);
+  // The runner's own config (token) and state (host secrets) are never deliverable or usable as cwd, even under an allowed root.
+  // A root inside either folder makes PathPolicy throw, so the runner refuses to start.
+  const policy = new PathPolicy(config.allowedRoots, [...config.quarantine, cdir, sdir]);
   const logger = new Logger(sdir, opts.quiet);
   const store = new EventStore(sdir, Date.now, logger);
   // The own-identity lookup can fail transiently under load (PowerShell start-up); retry before refusing to start.
