@@ -42,10 +42,20 @@ export const DLL_INIT = /exit code 3221225794/;
 /** Splits a decoded text stream into lines. Feed it strings from a streaming UTF-8 decoder, never raw chunks joined by `+=` on Buffers. */
 export class LineSplitter {
   private buf = '';
+  /** Unterminated lines discarded for exceeding `max`; the caller reads and resets it. */
+  dropped = 0;
+  private max: number;
+  constructor(max = 32 * 1024 * 1024) {
+    this.max = max;
+  }
   push(chunk: string): string[] {
     this.buf += chunk;
     const lines = this.buf.split('\n');
     this.buf = lines.pop() ?? '';
+    if (this.buf.length > this.max) {
+      this.buf = '';
+      this.dropped++;
+    }
     return lines.filter((l) => l.trim());
   }
 }

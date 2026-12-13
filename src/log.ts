@@ -43,7 +43,8 @@ export class Logger {
           fs.readSync(fd, b, 0, len, fs.fstatSync(fd).size - len);
           for (const l of b.toString('utf8').split('\n')) {
             try {
-              this.last = Math.max(this.last, (JSON.parse(l) as { logId?: number }).logId ?? 0);
+              const id = (JSON.parse(l) as { logId?: unknown }).logId;
+              if (Number.isSafeInteger(id)) this.last = Math.max(this.last, id as number); // a foreign value must not poison the counter
             } catch {
               /* torn line */
             }
@@ -64,10 +65,15 @@ export class Logger {
       for (let i = KEEP - 1; i >= 1; i--)
         if (fs.existsSync(`${this.file}.${i}`)) fs.renameSync(`${this.file}.${i}`, `${this.file}.${i + 1}`);
       fs.renameSync(this.file, `${this.file}.1`);
-    } catch {
-      /* missing file or rotation failure: keep appending */
+    } catch (e) {
+      // Keep appending, but say so once: a log that cannot rotate grows without bound.
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT' && !this.rotateFailed) {
+        this.rotateFailed = true;
+        process.stderr.write(`${new Date().toISOString()} warn log rotation failed (${(e as Error).message})\n`);
+      }
     }
   }
+  private rotateFailed = false;
 
   /** Reserve an id so an event can carry it before the entry (which then also carries the event's seq) is written. */
   reserve(): number {

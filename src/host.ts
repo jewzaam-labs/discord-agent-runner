@@ -15,6 +15,7 @@ const GRACE_MS = 60 * 60 * 1000; // claude gone and nobody collected the exit: l
 const AUTH_MS = 5000;
 const PREAUTH_MAX_BYTES = 1024; // the auth frame is about 60 bytes
 const PREAUTH_MAX_SOCKETS = 4;
+const MAX_LINE = 32 * 1024 * 1024; // longest claude stdout line the busy scan keeps in memory
 // When the table is full, the oldest unauthenticated socket is evicted only if it is older than this; otherwise the new connection is refused.
 // Evicting at once would let a peer displace the runner's own handshake; never evicting would let idle strangers lock the runner out
 // for AUTH_MS. A real runner completes the HMAC handshake in milliseconds, so a socket still unauthenticated after 1 s is not one.
@@ -100,6 +101,10 @@ function main(): void {
   // Track busy (a user message was sent and no result came yet) and the last background_tasks_changed, for the hello frame.
   const scan = (d: string) => {
     tail += d;
+    if (tail.length > MAX_LINE && !tail.includes('\n')) {
+      note('claude stdout line over the scan limit; skipped for busy tracking');
+      tail = ''; // a line this long is not a result or background frame; do not hold it all
+    }
     let i: number;
     while ((i = tail.indexOf('\n')) >= 0) {
       const l = tail.slice(0, i);
@@ -176,9 +181,13 @@ function main(): void {
         try {
           f = JSON.parse(l);
         } catch {
+          if (l.trim()) note(authed ? 'malformed frame from runner' : 'malformed pre-auth frame');
           continue;
         }
-        if (typeof f !== 'object' || f === null) continue;
+        if (typeof f !== 'object' || f === null) {
+          note(authed ? 'malformed frame from runner' : 'malformed pre-auth frame');
+          continue;
+        }
         if (!authed) {
           if (typeof f.n !== 'string' || !sameProof(f.a, proof(secret, 'runner', hostNonce, f.n, cfg.pipe))) {
             note('runner proof rejected');
@@ -211,7 +220,10 @@ function main(): void {
           setTimeout(bye, 1000).unref();
         }
       }
-      if (!authed && buf.length > PREAUTH_MAX_BYTES) c.destroy(); // unparsed leftover only
+      if (!authed && buf.length > PREAUTH_MAX_BYTES) {
+        note('oversized pre-auth input');
+        c.destroy(); // unparsed leftover only
+      }
     });
   });
   server.on('error', (e) => die(`pipe server error: ${e.message}`));

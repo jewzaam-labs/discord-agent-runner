@@ -354,6 +354,10 @@ export class Session {
       if (this.proc !== proc) return;
       this.sawOutput = true;
       for (const l of this.lines.push(d)) this.line(l);
+      if (this.lines.dropped) {
+        this.log('claude output line over the size limit dropped', { lines: this.lines.dropped }, 'warn');
+        this.lines.dropped = 0;
+      }
     });
     proc.on('err', (d: string) => {
       if (this.proc !== proc) return;
@@ -378,7 +382,7 @@ export class Session {
       this.log('retrying start with the other session flag', { flag: flag ? '--resume' : '--session-id' });
       if (!this.launch(flag)) {
         // launch() reported spawn_failed; keep the messages for the next start and close the turn
-        this.rec.queue.unshift(...msgs.map((text) => ({ text })));
+        this.rec.queue.unshift(...msgs.map((text) => ({ text, redeliver: true as const }))); // already accepted once
         this.deps.emit(this.key, 'turn.finished', { result: 'error' });
         this.teardown(false);
         this.touch();
@@ -400,7 +404,16 @@ export class Session {
     this.deps.settled();
   }
 
+  /** A throw here would surface in a socket event handler and exit the runner: log it (never the line) and carry on. */
   private line(l: string) {
+    try {
+      this.handleLine(l);
+    } catch (e) {
+      this.log('failed to process a claude output line', { detail: (e as Error)?.message ?? String(e) }, 'warn');
+    }
+  }
+
+  private handleLine(l: string) {
     const e = parseLine(l);
     if (!e) return;
     this.activity();
@@ -485,10 +498,9 @@ export class Session {
       for (const p of requested.slice(0, MAX_FILES)) {
         const c = this.deps.checkFile(p);
         if (c.ok) this.deps.emit(this.key, 'assistant.file', { path: c.path });
-        else this.deps.emit(this.key, 'file.refused', { reason: c.reason });
+        else this.refuseFile(c.reason);
       }
-      if (requested.length > MAX_FILES)
-        this.deps.emit(this.key, 'file.refused', { reason: `more than ${MAX_FILES} files` });
+      if (requested.length > MAX_FILES) this.refuseFile(`more than ${MAX_FILES} files`);
     }
     const limitText = typeof e.result === 'string' ? e.result : '';
     if (LIMIT_RE.test(limitText)) {
@@ -503,6 +515,12 @@ export class Session {
     this.armIdle();
     this.touch();
     this.deps.settled();
+  }
+
+  /** A file the model asked to send was refused: an event for the client and a log entry (never the path) for the operator. */
+  private refuseFile(reason: string) {
+    this.log('file delivery refused', { reason }, 'warn');
+    this.deps.emit(this.key, 'file.refused', { reason });
   }
 
   private armIdle() {

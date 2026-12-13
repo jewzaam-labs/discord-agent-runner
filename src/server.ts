@@ -182,7 +182,9 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
     if (url.pathname === '/v1/sessions' && method === 'GET') return send(res, 200, manager.list());
 
     const m = /^\/v1\/sessions\/([^/]+)(?:\/([a-z]+))?$/.exec(url.pathname);
-    const handler = m ? sessionRoutes[m[2] ?? '']?.[method] : undefined;
+    // own properties only: a path word such as "constructor" must not resolve to an inherited member
+    const route = m ? (Object.hasOwn(sessionRoutes, m[2] ?? '') ? sessionRoutes[m[2] ?? ''] : undefined) : undefined;
+    const handler = route && Object.hasOwn(route, method) ? route[method] : undefined;
     if (!m || !handler) return send(res, 404, { error: 'not found' });
     let key = '';
     try {
