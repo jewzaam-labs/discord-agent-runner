@@ -8,7 +8,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
-import { nonce, proof, sameProof } from './handshake.ts';
+import { nonce, preauthAdmit, proof, sameProof } from './handshake.ts';
 import { isWin, killTree } from './platform.ts';
 
 const GRACE_MS = 60 * 60 * 1000; // claude gone and nobody collected the exit: leave after this
@@ -114,11 +114,12 @@ function main(): void {
     let authed = false;
     let buf = '';
     const hostNonce = nonce();
-    if (unauthed.size >= PREAUTH_MAX_SOCKETS) {
-      const [oldest, since] = unauthed.entries().next().value!;
-      if (Date.now() - since < PREAUTH_EVICT_MS) return void c.destroy(); // table full of fresh handshakes: refuse the newcomer
-      unauthed.delete(oldest); // not waiting for its close event, or a burst could overfill the table
-      oldest.destroy();
+    const first = unauthed.entries().next().value;
+    const decision = preauthAdmit(unauthed.size, first?.[1], Date.now(), PREAUTH_MAX_SOCKETS, PREAUTH_EVICT_MS);
+    if (decision === 'refuse') return void c.destroy(); // table full of fresh handshakes: refuse the newcomer
+    if (decision === 'evict' && first) {
+      unauthed.delete(first[0]); // not waiting for its close event, or a burst could overfill the table
+      first[0].destroy();
     }
     unauthed.set(c, Date.now());
     const settle = () => unauthed.delete(c);
