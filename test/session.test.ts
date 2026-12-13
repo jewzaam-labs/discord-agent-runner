@@ -97,6 +97,22 @@ const assistant = (text: string, usage = { input_tokens: 200 }) => ({
   message: { model: 'm', content: [{ type: 'text', text }], usage },
 });
 
+test('start error: when the retry with the other flag cannot launch, messages are requeued and the turn ends in error', () => {
+  const t = setup();
+  t.s.deliver('hello');
+  t.ctl.throwLaunch = true;
+  t.proc().emit('err', 'Error: Session ID s is already in use.');
+  t.proc().emit('close', 1);
+  assert.deepEqual(
+    t.fails.map((f) => f.code),
+    ['spawn_failed'],
+  );
+  assert.deepEqual(t.s.rec.queue, [{ text: 'hello' }]);
+  assert.equal(t.events.find((e) => e.type === 'turn.finished')?.result, 'error');
+  assert.equal(t.s.live, false);
+  assert.equal(t.s.state, 'pending');
+});
+
 test('a message starts the process with --session-id; the result ends the turn with events in order', () => {
   const t = setup();
   assert.equal(t.s.state, 'stopped');

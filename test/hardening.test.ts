@@ -1,13 +1,14 @@
 // Review fixes: config fails closed, logging never throws, corrupt state is kept and reported, kills report failure, host pre-auth limits.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { defaultConfig, parseConfig } from '../src/config.ts';
 import { Logger } from '../src/log.ts';
-import { isWin, killTree, run } from '../src/platform.ts';
+import { ensureOwnerDir, isWin, killTree, run } from '../src/platform.ts';
 import { startHarness } from '../testkit/harness.ts';
 
 test('config rejects unknown keys and relative quarantine paths', () => {
@@ -85,6 +86,23 @@ test('the runner refuses to start when the https key file is accessible to other
       startHarness({ tlsCert: f, tlsKey: f }, { tmp }),
       /(accessible to other users|grants access to others)/,
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('a config refusal on a fresh state folder is written to runner.log', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dar-fresh-'));
+  try {
+    const cfg = path.join(tmp, 'cfg');
+    const state = path.join(tmp, 'state'); // does not exist yet
+    await ensureOwnerDir(cfg);
+    fs.writeFileSync(path.join(cfg, 'config.json'), '{ not json');
+    const env = { ...process.env, DISCORD_AGENT_RUNNER_CONFIG_DIR: cfg, DISCORD_AGENT_RUNNER_STATE_DIR: state };
+    const r = spawnSync(process.execPath, [path.resolve('src/main.ts')], { env, encoding: 'utf8', timeout: 60000 });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /refusing to start/);
+    assert.match(fs.readFileSync(path.join(state, 'runner.log'), 'utf8'), /refusing to start.*not valid JSON/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

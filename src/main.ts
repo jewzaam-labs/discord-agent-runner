@@ -7,7 +7,7 @@ import { startRunner } from './runner.ts';
 const NL = String.fromCharCode(10);
 const stack = (e: unknown) => String((e as Error)?.stack ?? e);
 
-// Best effort: the state folder may not exist yet (startRunner creates it with owner-only access), so never create it here.
+// Best effort: startRunner creates the owner-only state folder before anything can refuse; if that failed, stderr is all we have.
 let logger: Logger | null = null;
 const errorLog = (msg: string, e: unknown) => {
   try {
