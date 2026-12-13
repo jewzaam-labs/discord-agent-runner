@@ -128,7 +128,7 @@ test('a queued message on a stopped session with a free slot is delivered; a fai
   await say('f2', 'x');
   const n = launches;
   assert.ok(m.waiting.includes('f2'));
-  assert.ok(n >= 1 && n <= 3, `bounded launches (${n})`);
+  assert.equal(n, 1, 'a failed launch is not retried at once');
   m.settled();
   assert.equal(launches, n + 1, 'one retry per settle');
   assert.ok(m.waiting.includes('f2'));
