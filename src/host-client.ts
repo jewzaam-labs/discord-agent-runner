@@ -7,7 +7,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nonce, proof, sameProof } from './handshake.ts';
-import { isWin, killTree, lookupProcess, processInfo } from './platform.ts';
+import { isWin, killTree, lookupProcess, processInfo, rmQuiet } from './platform.ts';
 
 export interface HostRecord {
   sessionId: string;
@@ -105,11 +105,18 @@ export class HostProc extends EventEmitter implements Proc {
           try {
             f = JSON.parse(l);
           } catch {
+            if (l.trim()) this.note('malformed frame from host'); // never the content: a squatter's frames are not ours to log
             continue;
           }
-          if (typeof f !== 'object' || f === null) continue;
+          if (typeof f !== 'object' || f === null) {
+            this.note('malformed frame from host');
+            continue;
+          }
           if (stage === 'nonce') {
-            if (typeof f.n !== 'string') return void s.destroy();
+            if (typeof f.n !== 'string') {
+              this.note('host sent no nonce');
+              return void s.destroy();
+            }
             theirs = f.n;
             mine = nonce();
             s.write(JSON.stringify({ a: proof(secret, 'runner', theirs, mine, host.pipe), n: mine }) + '\n');
@@ -135,7 +142,10 @@ export class HostProc extends EventEmitter implements Proc {
           else if (f.r) s.write(JSON.stringify({ ak: 1 }) + '\n'); // replay complete: the host may drop its buffer
         }
         // Cap only what is left unparsed before the handshake completes (frames are about 100 bytes); replay after it is unbounded.
-        if (stage !== 'ok' && buf.length > 1024) s.destroy();
+        if (stage !== 'ok' && buf.length > 1024) {
+          this.note('oversized handshake frame');
+          s.destroy();
+        }
       });
       s.on('error', (e) => this.note(`socket: ${e.message}`));
       s.on('close', () => {
@@ -170,7 +180,9 @@ export class HostProc extends EventEmitter implements Proc {
     // Not connected (never handshook, or already closed): the host would never hear a queued request, so kill it by pid.
     this.closed = true;
     this.conn?.destroy();
-    void killHostByPid(this.host, this.stateDir, this.log, this.ready);
+    killHostByPid(this.host, this.stateDir, this.log, this.ready).catch((e: unknown) =>
+      this.log?.('host kill by pid failed', { hostPid: this.host.pid, detail: String((e as Error)?.message ?? e) }),
+    );
   }
   /** Drop the connection; claude keeps running under its host. */
   detach() {
@@ -234,7 +246,7 @@ export async function killHostByPid(
   }
   if (gone && secret) {
     killing.delete(secret);
-    fs.rmSync(secret, { force: true });
+    rmQuiet(secret, (m) => log?.(m, { hostPid: pid }));
   }
 }
 
@@ -272,17 +284,24 @@ export function startHost(o: StartOptions): Proc {
     { mode: 0o600 },
   );
   // The host's stdout/stderr (its fatal-exit lines, crashes) go to an owner-only per-session file.
-  const logFd = fs.openSync(hostLogPath(o.stateDir, o.sessionId), 'a', 0o600);
   let child;
   try {
-    child = spawn(process.execPath, [HOST_SCRIPT, cfg], {
-      detached: true,
-      stdio: ['ignore', logFd, logFd],
-      windowsHide: true,
-      env: o.env,
-    });
-  } finally {
-    fs.closeSync(logFd);
+    const logFd = fs.openSync(hostLogPath(o.stateDir, o.sessionId), 'a', 0o600);
+    try {
+      child = spawn(process.execPath, [HOST_SCRIPT, cfg], {
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+        windowsHide: true,
+        env: o.env,
+      });
+    } finally {
+      fs.closeSync(logFd);
+    }
+  } catch (e) {
+    // No host will ever read these: do not leave the secret and the launch config behind.
+    rmQuiet(secretFile, () => {});
+    rmQuiet(cfg, () => {});
+    throw e;
   }
   child.unref();
   const host: HostRecord = { sessionId: o.sessionId, pid: child.pid ?? 0, startTime: null, owner: null, pipe, gen };
@@ -347,13 +366,21 @@ export async function reattachHost(
 }
 
 /** Remove the secrets of a session's hosts (one generation, or all when `gen` is omitted) except those still being killed. */
-export function removeHostFiles(stateDir: string, sessionId: string, gen?: string): void {
-  const all = () => (fs.existsSync(hostsDir(stateDir)) ? fs.readdirSync(hostsDir(stateDir)) : []);
+export function removeHostFiles(stateDir: string, sessionId: string, gen?: string, log?: HostLog): void {
+  const onFail = (m: string) => log?.(m, { sessionId });
+  const all = (): string[] => {
+    try {
+      return fs.readdirSync(hostsDir(stateDir));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') onFail(`cannot list hosts folder: ${(e as Error).message}`);
+      return [];
+    }
+  };
   const names = gen
     ? [path.basename(secretPath(stateDir, sessionId, gen))]
     : all().filter((n) => n === `${sessionId}.secret` || (n.startsWith(`${sessionId}.`) && n.endsWith('.secret')));
   for (const n of names) {
     const f = path.join(hostsDir(stateDir), n);
-    if (!killing.has(f)) fs.rmSync(f, { force: true });
+    if (!killing.has(f)) rmQuiet(f, onFail);
   }
 }

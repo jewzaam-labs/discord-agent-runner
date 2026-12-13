@@ -30,13 +30,23 @@ export class EventStore {
       for (const line of fs.readFileSync(this.file, 'utf8').split('\n')) {
         try {
           const e = JSON.parse(line) as RunnerEvent;
-          if (typeof e.seq === 'number') this.events.push(e);
+          if (
+            Number.isSafeInteger(e.seq) &&
+            typeof e.t === 'string' &&
+            typeof e.key === 'string' &&
+            typeof e.type === 'string'
+          )
+            this.events.push(e);
         } catch {
           /* torn or blank line */
         }
       }
-    } catch {
-      /* first start */
+    } catch (err) {
+      // Only a missing file is a first start; anything else means history exists that we could not read.
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+        this.logger?.write('error', 'events.jsonl unreadable; starting with no events', {
+          detail: (err as Error).message,
+        });
     }
     this.lastSeq = this.events.at(-1)?.seq ?? 0;
     this.prune();
@@ -50,7 +60,17 @@ export class EventStore {
     } catch (err) {
       this.logger?.write('warn', 'event not persisted; kept in memory', { seq: e.seq, detail: (err as Error).message });
     }
-    for (const s of this.subscribers) s(e);
+    // One failing subscriber must not stop the others, or throw into the session event path that appended the event.
+    for (const s of this.subscribers) {
+      try {
+        s(e);
+      } catch (err) {
+        this.logger?.write('warn', 'event subscriber failed', {
+          seq: e.seq,
+          detail: (err as Error)?.message ?? String(err),
+        });
+      }
+    }
     return e;
   }
 

@@ -5,6 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const isWin = process.platform === 'win32';
+
+/** Remove a file; a failure (locked, permissions) is reported to `onFail` instead of thrown into an event or API path. */
+export function rmQuiet(file: string, onFail: (msg: string) => void): void {
+  try {
+    fs.rmSync(file, { force: true });
+  } catch (e) {
+    onFail(`cannot remove ${file}: ${(e as Error).message}`);
+  }
+}
 const APP = 'discord-agent-runner';
 
 export function configDir(env: NodeJS.ProcessEnv = process.env): string {

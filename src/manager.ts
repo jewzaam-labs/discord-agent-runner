@@ -11,11 +11,13 @@ import {
   removeHostFiles,
   startHost,
   type HostLog,
+  type HostRecord,
   type Proc,
 } from './host-client.ts';
-import { isSessionId, isSessionKey, newSessionId } from './ids.ts';
+import { isSafeName, isSessionId, isSessionKey, newSessionId } from './ids.ts';
 import { stderrSummary, type Logger } from './log.ts';
 import { PathPolicy, RunnerError } from './paths.ts';
+import { rmQuiet } from './platform.ts';
 import { Session, type ErrorCode, type SessionDeps, type SessionRecord, type SessionView } from './session.ts';
 import type { EventStore } from './store.ts';
 
@@ -36,6 +38,8 @@ export interface ManagerOptions {
 const SESSIONS_VERSION = 1;
 const MAX_PROMPT = 512 * 1024;
 const MAX_TEXT = 1024 * 1024;
+const MAX_ATTACHMENTS = 50;
+const MAX_NOTE = 64 * 1024; // one host-log entry
 
 export class Manager {
   o: ManagerOptions;
@@ -61,8 +65,14 @@ export class Manager {
           return { ok: false, reason: (e as Error).message };
         }
       },
-      recheckHost: (s) => void this.recheckHost(s),
-      killHost: (s, host) => void killHostByPid(host, o.stateDir, this.hostLog(s)),
+      recheckHost: (s) =>
+        void this.recheckHost(s).catch((e: unknown) =>
+          o.logger.write('error', 'host recheck failed', { key: s.key, detail: (e as Error)?.message ?? String(e) }),
+        ),
+      killHost: (s, host) =>
+        void killHostByPid(host, o.stateDir, this.hostLog(s)).catch((e: unknown) =>
+          this.hostLog(s)('host kill by pid failed', { hostPid: host.pid, detail: (e as Error)?.message ?? String(e) }),
+        ),
       settled: () => this.settled(),
       save: () => this.save(),
       log: (msg, fields, level = 'info') => void o.logger.write(level, msg, fields),
@@ -106,7 +116,8 @@ export class Manager {
           /* unreadable: nothing to copy */
         }
         logger.write('error', 'sessions.json unreadable; starting with no sessions', {
-          detail: (e as Error).message,
+          // a JSON.parse message quotes a snippet of the file, which holds prompts and messages
+          detail: e instanceof SyntaxError ? 'not valid JSON' : (e as Error).message,
           backup,
         });
         this.sessions.clear();
@@ -167,7 +178,8 @@ export class Manager {
       log: this.hostLog(s),
     });
     // Claude has read the prompt file once it speaks (or died): remove it. Every launch, --resume included, rewrites it above.
-    const rm = () => fs.rmSync(promptFile, { force: true });
+    const rm = () =>
+      rmQuiet(promptFile, (m) => this.o.logger.write('warn', m, { key: s.key, sessionId: s.rec.sessionId }));
     proc.once('out', rm);
     proc.once('err', rm);
     proc.once('close', rm);
@@ -178,11 +190,13 @@ export class Manager {
     return path.join(this.o.stateDir, 'prompts', `${sessionId}.md`);
   }
 
-  /** Append a line to the owner-only host log; runner.log keeps summaries only. Routine stderr stops at HOST_LOG_CAP; failures are always written. */
+  /** Append a line to the owner-only host log; runner.log keeps summaries only. Routine stderr and turn errors stop at HOST_LOG_CAP; failures are always written. */
   private hostNote(s: Session, label: string, detail: string): string {
     const hostLog = hostLogPath(this.o.stateDir, s.rec.sessionId);
     try {
-      if (label === 'stderr' && fileSize(hostLog) > HOST_LOG_CAP) return hostLog;
+      if ((label === 'stderr' || label === 'turn error') && fileSize(hostLog) > HOST_LOG_CAP) return hostLog;
+      if (detail.length > MAX_NOTE)
+        detail = `${detail.slice(0, MAX_NOTE)}... (${detail.length - MAX_NOTE} more characters cut)`;
       fs.mkdirSync(path.dirname(hostLog), { recursive: true, mode: 0o700 }); // a launch refused before any host start
       fs.appendFileSync(hostLog, `${new Date().toISOString()} ${label}: ${detail}\n`, { mode: 0o600 });
     } catch {
@@ -291,6 +305,8 @@ export class Manager {
 
   /** A slot may be free: start waiting sessions in arrival order. Also sweeps secrets of sessions without a host. */
   settled(): void {
+    // A live session needs no slot: deliver what is queued for it first, in order, wherever it stands in the waiting list.
+    for (const s of this.sessions.values()) if (s.live && s.rec.queue.length) s.flushQueue();
     const failed: string[] = []; // re-added after the loop so a failed launch is not retried until the next settle
     while (this.waiting.length) {
       const s = this.sessions.get(this.waiting[0] ?? '');
@@ -307,7 +323,8 @@ export class Manager {
       if (s.rec.queue.length && !s.live) failed.push(s.key);
     }
     for (const k of failed) if (!this.waiting.includes(k)) this.waiting.push(k);
-    for (const s of this.sessions.values()) if (!s.rec.host) removeHostFiles(this.o.stateDir, s.rec.sessionId);
+    for (const s of this.sessions.values())
+      if (!s.rec.host) removeHostFiles(this.o.stateDir, s.rec.sessionId, undefined, this.hostLog(s));
   }
 
   // ---- API operations
@@ -350,6 +367,16 @@ export class Manager {
     return null;
   }
 
+  /** Canonical path or RunnerError(400); a refusal is logged (never the path) so a probing client leaves a trace. */
+  private canon(p: unknown, kind: 'dir' | 'file', what: string): string {
+    try {
+      return this.o.policy.canonical(p, kind);
+    } catch (e) {
+      this.o.logger.write('warn', 'path refused', { what, reason: (e as Error).message });
+      throw e;
+    }
+  }
+
   /** Create or update the mapping for `key`. Returns the session and whether it was created. */
   put(key: string, body: unknown): { session: Session; created: boolean } {
     if (!isSessionKey(key)) throw new RunnerError(400, 'invalid key');
@@ -364,7 +391,7 @@ export class Manager {
     ) {
       throw new RunnerError(400, 'invalid appendSystemPrompt');
     }
-    const cwd = this.o.policy.canonical(b.cwd ?? existing?.rec.cwd, 'dir');
+    const cwd = this.canon(b.cwd ?? existing?.rec.cwd, 'dir', 'cwd');
     const prompt = (b.appendSystemPrompt as string | undefined) ?? existing?.rec.appendSystemPrompt ?? '';
 
     if (existing) {
@@ -390,7 +417,7 @@ export class Manager {
       const tcwd = this.transcriptCwd(b.sessionId);
       if (tcwd === null) throw new RunnerError(400, 'no Claude Code transcript with that sessionId');
       try {
-        this.o.policy.canonical(tcwd, 'dir');
+        this.canon(tcwd, 'dir', 'transcript cwd');
       } catch {
         throw new RunnerError(400, "the transcript's working folder is outside the allowed roots");
       }
@@ -425,12 +452,15 @@ export class Manager {
     let text = b.text;
     if (b.attachments !== undefined) {
       if (!Array.isArray(b.attachments)) throw new RunnerError(400, 'attachments must be an array of paths');
-      const files = b.attachments.map((a) => this.o.policy.canonical(a, 'file'));
+      if (b.attachments.length > MAX_ATTACHMENTS)
+        throw new RunnerError(400, `too many attachments (max ${MAX_ATTACHMENTS})`);
+      const files = b.attachments.map((a) => this.canon(a, 'file', 'attachment'));
       if (files.length) text += `\n\nAttached files (you may read them):\n${files.map((f) => `- ${f}`).join('\n')}`;
     }
     s.rec.lastUserMessageAt = new Date().toISOString();
     // A failed delivery (launch error) is queued like a message that found no slot: nothing is dropped.
-    const slot = s.live || (!s.rec.queue.length && this.slot());
+    // Queued messages go first: a live session with a queue (e.g. just reattached) gets this one behind them.
+    const slot = s.rec.queue.length ? false : s.live || this.slot();
     const canTry = !!slot;
     const wasLive = s.live;
     if (!(canTry && s.deliver(text))) {
@@ -474,10 +504,11 @@ export class Manager {
     s.stop();
     this.sessions.delete(key);
     this.waiting = this.waiting.filter((k) => k !== key);
-    removeHostFiles(this.o.stateDir, s.rec.sessionId);
-    fs.rmSync(this.promptFile(s.rec.sessionId), { force: true });
-    fs.rmSync(hostLogPath(this.o.stateDir, s.rec.sessionId), { force: true });
-    this.save();
+    this.save(); // first: a file that cannot be removed must not bring the session back after a restart
+    const log = this.hostLog(s);
+    removeHostFiles(this.o.stateDir, s.rec.sessionId, undefined, log);
+    for (const f of [this.promptFile(s.rec.sessionId), hostLogPath(this.o.stateDir, s.rec.sessionId)])
+      rmQuiet(f, (m) => log(m, {}));
   }
 
   /** Runner exit: leave every claude running under its host. */
@@ -515,7 +546,24 @@ const fileSize = (f: string): number => {
   }
 };
 
+/** sessions.json is not trusted: ids become file names and CLI values, the model a CLI value, the host record a pipe and a pid to kill. */
 function isSessionRecord(r: unknown): r is SessionRecord {
   const o = r as Partial<SessionRecord> | null;
-  return !!o && typeof o.key === 'string' && typeof o.sessionId === 'string' && Array.isArray(o.queue);
+  if (!o || !isSessionKey(o.key) || !isSafeName(o.sessionId)) return false;
+  if (typeof o.model !== 'string' || !MODEL_RE.test(o.model)) return false;
+  if (typeof o.cwd !== 'string' || (o.appendSystemPrompt !== undefined && typeof o.appendSystemPrompt !== 'string'))
+    return false;
+  if (!Array.isArray(o.queue) || !o.queue.every((m) => typeof (m as { text?: unknown } | null)?.text === 'string'))
+    return false;
+  const h = o.host as Partial<HostRecord> | null | undefined;
+  if (h === null || h === undefined) return true;
+  return (
+    typeof h === 'object' &&
+    h.sessionId === o.sessionId &&
+    Number.isSafeInteger(h.pid) &&
+    typeof h.pipe === 'string' &&
+    (h.gen === undefined || isSafeName(h.gen)) &&
+    (h.startTime === null || typeof h.startTime === 'string') &&
+    (h.owner === null || typeof h.owner === 'string')
+  );
 }

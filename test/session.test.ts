@@ -116,7 +116,7 @@ test('start error: when the retry with the other flag cannot launch, messages ar
     t.fails.map((f) => f.code),
     ['spawn_failed'],
   );
-  assert.deepEqual(t.s.rec.queue, [{ text: 'hello' }]);
+  assert.deepEqual(t.s.rec.queue, [{ text: 'hello', redeliver: true }]);
   assert.equal(t.events.find((e) => e.type === 'turn.finished')?.result, 'error');
   assert.equal(t.s.live, false);
   assert.equal(t.s.state, 'pending');
