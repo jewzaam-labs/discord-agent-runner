@@ -296,6 +296,7 @@ export class Manager {
       const s = this.sessions.get(this.waiting[0] ?? '');
       if (!s || !s.rec.queue.length || s.live) {
         this.waiting.shift();
+        if (s?.live && s.rec.queue.length) s.flushQueue(); // e.g. reattached with messages still queued: deliver, in order
         continue;
       }
       const slot = this.slot();
