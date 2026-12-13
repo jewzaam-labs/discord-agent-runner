@@ -198,6 +198,7 @@ export class Manager {
 
   /** A slot may be free: start waiting sessions in arrival order. Also sweeps secrets of sessions without a host. */
   settled(): void {
+    const failed: string[] = []; // re-added after the loop so a failed launch is not retried until the next settle
     while (this.waiting.length) {
       const s = this.sessions.get(this.waiting[0] ?? '');
       if (!s || !s.rec.queue.length || s.live) {
@@ -207,7 +208,9 @@ export class Manager {
       if (!this.slot()) break;
       this.waiting.shift();
       s.flushQueue();
+      if (s.rec.queue.length && !s.live) failed.push(s.key);
     }
+    for (const k of failed) if (!this.waiting.includes(k)) this.waiting.push(k);
     for (const s of this.sessions.values()) if (!s.rec.host) removeHostFiles(this.o.stateDir, s.rec.sessionId);
   }
 
@@ -229,8 +232,10 @@ export class Manager {
     let dirs: string[] = [];
     try {
       dirs = fs.readdirSync(projects);
-    } catch {
-      return null;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      void this.o.logger.write('warn', 'cannot read the projects folder', { sessionId, error: String(e) });
+      throw new RunnerError(500, 'cannot read the Claude Code projects folder');
     }
     for (const d of dirs) {
       const f = path.join(projects, d, `${sessionId}.jsonl`);
@@ -332,6 +337,7 @@ export class Manager {
     if (!((s.live || (!s.rec.queue.length && this.slot())) && s.deliver(text))) {
       s.enqueue(text);
       if (!this.waiting.includes(key)) this.waiting.push(key);
+      this.settled(); // a slot may be free for a stopped session
     }
     this.save();
     return s.rec.queue.length;

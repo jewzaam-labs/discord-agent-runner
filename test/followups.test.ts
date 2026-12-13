@@ -115,3 +115,37 @@ test('an SSE client that cannot keep up is dropped with a warn log and counted i
   server.closeAllConnections();
   await new Promise((r) => server.close(r));
 });
+
+test('a queued message on a stopped session with a free slot is delivered; a failing launch stays in waiting without spinning', async () => {
+  await newSession(h, 'f2');
+  const m = h.runner.manager;
+  const s = m.get('f2');
+  let launches = 0;
+  m.o.launch = () => {
+    launches++;
+    throw new Error('boom');
+  };
+  await say('f2', 'x');
+  const n = launches;
+  assert.ok(m.waiting.includes('f2'));
+  assert.ok(n >= 1 && n <= 3, `bounded launches (${n})`);
+  m.settled();
+  assert.equal(launches, n + 1, 'one retry per settle');
+  assert.ok(m.waiting.includes('f2'));
+  m.o.launch = undefined;
+  s.enqueue('y');
+  m.settled();
+  await waitUntil(() => s.rec.queue.length === 0);
+});
+
+test('an unreadable projects folder is a 500, a missing one a 400', async () => {
+  const id = '99999999-2222-4333-8444-555555555555';
+  fs.rmSync(path.join(h.claudeHome, 'projects'), { recursive: true, force: true });
+  assert.equal((await newSession(h, 'u1', { sessionId: id })).status, 400);
+  fs.mkdirSync(h.claudeHome, { recursive: true });
+  fs.writeFileSync(path.join(h.claudeHome, 'projects'), 'a file, not a folder'); // ENOTDIR
+  const r = await newSession(h, 'u1', { sessionId: id });
+  assert.equal(r.status, 500);
+  assert.match(r.json.error, /projects folder/);
+  fs.rmSync(path.join(h.claudeHome, 'projects'), { force: true });
+});
