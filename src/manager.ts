@@ -25,6 +25,7 @@ export interface ManagerOptions {
   launch?: (s: Session, resume: boolean) => Proc;
 }
 
+const SESSIONS_VERSION = 1;
 const MAX_PROMPT = 512 * 1024;
 const MAX_TEXT = 1024 * 1024;
 
@@ -35,6 +36,7 @@ export class Manager {
   closing = false;
   private deps: SessionDeps;
   private file: string;
+  private readOnly = false;
 
   constructor(o: ManagerOptions) {
     this.o = o;
@@ -55,11 +57,32 @@ export class Manager {
       log: (msg, fields, level = 'info') => void o.logger.write(level, msg, fields),
       idleMs: o.config.idleMinutes * 60 * 1000,
     };
+    this.load();
+    for (const s of this.sessions.values()) if (s.rec.queue.length) this.waiting.push(s.key);
+  }
+
+  /** sessions.json: { version, sessions[] }. Unknown fields are ignored, invalid records skipped; a newer version is never overwritten. */
+  private load(): void {
+    const { logger } = this.o;
     try {
-      const saved = JSON.parse(fs.readFileSync(this.file, 'utf8')) as { sessions?: unknown };
+      const saved = JSON.parse(fs.readFileSync(this.file, 'utf8')) as { version?: unknown; sessions?: unknown };
+      if (typeof saved.version === 'number' && saved.version > SESSIONS_VERSION) {
+        const copy = `${this.file}.newer-${Date.now()}`;
+        fs.copyFileSync(this.file, copy);
+        this.readOnly = true;
+        logger.write('error', 'sessions.json is from a newer version; not loading or overwriting it', {
+          version: saved.version,
+          copy,
+        });
+        return;
+      }
       if (!Array.isArray(saved.sessions)) throw new Error('"sessions" is not an array');
       for (const rec of saved.sessions as unknown[]) {
-        if (!isSessionRecord(rec)) throw new Error('invalid session record');
+        if (!isSessionRecord(rec)) {
+          const key = (rec as { key?: unknown } | null)?.key;
+          logger.write('warn', 'skipping invalid session record', typeof key === 'string' ? { key } : {});
+          continue;
+        }
         this.sessions.set(rec.key, new Session(rec, this.deps));
       }
     } catch (e) {
@@ -71,22 +94,26 @@ export class Manager {
         } catch {
           /* unreadable: nothing to copy */
         }
-        o.logger.write('error', 'sessions.json unreadable; starting with no sessions', {
+        logger.write('error', 'sessions.json unreadable; starting with no sessions', {
           detail: (e as Error).message,
           backup,
         });
         this.sessions.clear();
       }
     }
-    for (const s of this.sessions.values()) if (s.rec.queue.length) this.waiting.push(s.key);
   }
 
   save(): void {
+    if (this.readOnly) return void this.o.logger.write('error', 'sessions.json is from a newer version; not saved');
     try {
       const tmp = this.file + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify({ sessions: [...this.sessions.values()].map((s) => s.rec) }, null, 1), {
-        mode: 0o600,
-      });
+      fs.writeFileSync(
+        tmp,
+        JSON.stringify({ version: SESSIONS_VERSION, sessions: [...this.sessions.values()].map((s) => s.rec) }, null, 1),
+        {
+          mode: 0o600,
+        },
+      );
       fs.renameSync(tmp, this.file);
     } catch (e) {
       this.o.logger.write('error', 'sessions.json not saved; state is kept in memory', {

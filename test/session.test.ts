@@ -569,3 +569,13 @@ test('claude stderr chunks and error results are logged at warn with key and ses
   assert.deepEqual([r.level, r.key, r.sessionId, r.subtype, r.is_error], ['warn', 'k', 's', 'error_max_turns', true]);
   assert.ok(!JSON.stringify(r).includes('SECRET'));
 });
+
+test('a reattached session that crashes before any new output is crashed, not resume_failed', () => {
+  const t = setup();
+  const p = new FakeProc();
+  t.s.attach(p);
+  p.emit('hello', { busy: true, pid: 9, claudePid: 10, bg: null });
+  p.emit('err', 'No conversation found with session ID');
+  p.emit('close', 1);
+  assert.equal(t.fails[0]?.code, 'crashed');
+});

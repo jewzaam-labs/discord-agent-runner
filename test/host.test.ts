@@ -9,8 +9,8 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { userMessage } from '../src/claude.ts';
 import { nonce, proof } from '../src/handshake.ts';
-import { HostProc, secretPath as hostFile } from '../src/host-client.ts';
-import { isWin } from '../src/platform.ts';
+import { HostProc, removeHostFiles, secretPath as hostFile } from '../src/host-client.ts';
+import { isWin, processInfo } from '../src/platform.ts';
 import { killTree } from '../src/platform.ts';
 import { FAKE, newSession, sleep, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
 
@@ -407,4 +407,55 @@ test('an open question survives a runner restart: still shown, answerable, the t
   assert.equal((await h.api('GET', '/v1/sessions/r4')).json.question, null);
   const host = saved().find((x) => x.key === 'r4')?.host;
   if (host) killTree(host.pid);
+});
+
+/** A host record for a real sleeping process, with the identity the runner would have recorded. */
+async function sleeper() {
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  const gone = new Promise<void>((r) => child.once('exit', () => r()));
+  await waitUntil(async () => !!(await processInfo(child.pid!)));
+  const info = (await processInfo(child.pid!))!;
+  return { child, gone, host: { sessionId: 'sk', pid: child.pid!, ...info, pipe: '' } };
+}
+const silentServer = async (pipe: string) => {
+  const server = net.createServer((c) => c.on('error', () => {})); // accepts, never sends a nonce
+  await new Promise<void>((r) => server.listen(pipe, r));
+  return server;
+};
+
+test('kill without a completed handshake kills the host by pid and removes the secret only afterwards', async () => {
+  const state = fs.mkdtempSync(path.join(h.tmp, 'ks-'));
+  fs.mkdirSync(path.join(state, 'hosts'));
+  const secret = hostFile(state, 'sk');
+  fs.writeFileSync(secret, 'x');
+  const s = await sleeper();
+  const pipe = isWin ? `\\\\.\\pipe\\dar-silent-${nonce()}` : path.join(state, 'silent.sock');
+  const server = await silentServer(pipe);
+  const p = new HostProc({ ...s.host, pipe }, 'x', 600, undefined, state);
+  p.kill();
+  removeHostFiles(state, 'sk'); // the manager sweep runs right after teardown
+  assert.ok(fs.existsSync(secret), 'secret survives while the host is being killed');
+  await s.gone;
+  await waitUntil(() => !fs.existsSync(secret));
+  server.close();
+});
+
+test('kill by pid never touches a process whose start time differs; the secret is still removed', async () => {
+  const state = fs.mkdtempSync(path.join(h.tmp, 'ks-'));
+  fs.mkdirSync(path.join(state, 'hosts'));
+  const secret = hostFile(state, 'sk');
+  fs.writeFileSync(secret, 'x');
+  const s = await sleeper();
+  const p = new HostProc(
+    { ...s.host, startTime: '1', pipe: path.join(state, 'none.sock') },
+    'x',
+    600,
+    undefined,
+    state,
+  );
+  p.kill();
+  await waitUntil(() => !fs.existsSync(secret));
+  assert.ok(await processInfo(s.child.pid!), 'the unrelated process is still running');
+  killTree(s.child.pid!);
+  await s.gone;
 });

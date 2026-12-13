@@ -107,3 +107,29 @@ test('a config refusal on a fresh state folder is written to runner.log', async 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('sessions.json: version is written, invalid records are skipped, a newer version is kept and never overwritten', async () => {
+  const h = await startHarness({ cap: 1 });
+  try {
+    const file = path.join(h.stateDir, 'sessions.json');
+    await h.api('PUT', '/v1/sessions/good', { model: 'sonnet', cwd: h.root });
+    await h.restart(() => {
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.equal(saved.version, 1);
+      saved.extra = 'ignored';
+      saved.sessions.push({ key: 'broken' }, 42);
+      fs.writeFileSync(file, JSON.stringify(saved));
+    });
+    assert.equal((await h.api('GET', '/v1/sessions/good')).status, 200);
+    const log = fs.readFileSync(path.join(h.stateDir, 'runner.log'), 'utf8');
+    assert.match(log, /skipping invalid session record/);
+
+    const newer = JSON.stringify({ version: 2, sessions: [], future: true });
+    await h.restart(() => fs.writeFileSync(file, newer));
+    await h.api('PUT', '/v1/sessions/other', { model: 'sonnet', cwd: h.root });
+    assert.equal(fs.readFileSync(file, 'utf8'), newer, 'a newer file is never overwritten');
+    assert.ok(fs.readdirSync(h.stateDir).some((f) => f.startsWith('sessions.json.newer-')));
+  } finally {
+    await h.cleanup();
+  }
+});
