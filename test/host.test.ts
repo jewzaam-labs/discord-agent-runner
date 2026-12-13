@@ -11,6 +11,7 @@ import { userMessage } from '../src/claude.ts';
 import { nonce, proof } from '../src/handshake.ts';
 import {
   HostProc,
+  hostLogPath,
   LookupFailed,
   probes,
   reattachHost,
@@ -39,6 +40,7 @@ const spawnCount = () => {
 const saved = () =>
   JSON.parse(fs.readFileSync(path.join(h.stateDir, 'sessions.json'), 'utf8')).sessions as {
     key: string;
+    sessionId: string;
     host: { pid: number; pipe: string; startTime: string; gen?: string } | null;
   }[];
 
@@ -77,6 +79,8 @@ test('the host pipe name carries 128 random bits and the host refuses a runner t
     c.on('error', () => {});
   });
   assert.match(closed, /^\{"n":"[0-9a-f]{32}"\}\n$/, 'only the host nonce: no proof and no hello');
+  const log = hostLogPath(h.stateDir, saved().find((s) => s.key === 'r1')!.sessionId);
+  await waitUntil(() => fs.existsSync(log) && /runner proof rejected/.test(fs.readFileSync(log, 'utf8')));
 });
 
 /** A scripted host: expects the runner's proof for `secret` and proves itself with `hostSecret`; records what the runner sends. */

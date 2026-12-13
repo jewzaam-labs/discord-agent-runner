@@ -35,6 +35,21 @@ const die = (msg: string): never => {
   process.exit(1);
 };
 
+// Endpoint refusals and swallowed errors: one line per kind per second, with the count suppressed since the last line.
+const noted = new Map<string, { t: number; n: number }>();
+const note = (kind: string, detail = ''): void => {
+  const now = Date.now();
+  const e = noted.get(kind);
+  if (e && now - e.t < 1000) {
+    e.n++;
+    return;
+  }
+  noted.set(kind, { t: now, n: 0 });
+  const more = e?.n ? ` (${e.n} more since the last line)` : '';
+  process.stderr.write(`${new Date(now).toISOString()} host ${process.pid}: ${kind}${detail ? `: ${detail}` : ''}${more}
+`);
+};
+
 function main(): void {
   const cfgFile = process.argv[2] ?? '';
   const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) as HostConfig;
@@ -107,7 +122,7 @@ function main(): void {
     emit({ o: d });
   });
   claude.stderr.on('data', (d: string) => emit({ e: d }));
-  claude.stdin.on('error', () => {});
+  claude.stdin.on('error', (e) => note('claude stdin error', e.message));
   claude.on('error', (e) => {
     exited = -1;
     emit({ w: `claude failed to start: ${e.message}` });
@@ -127,16 +142,24 @@ function main(): void {
     const hostNonce = nonce();
     const first = unauthed.entries().next().value;
     const decision = preauthAdmit(unauthed.size, first?.[1], Date.now(), PREAUTH_MAX_SOCKETS, PREAUTH_EVICT_MS);
-    if (decision === 'refuse') return void c.destroy(); // table full of fresh handshakes: refuse the newcomer
+    if (decision === 'refuse') {
+      note('connection refused: pre-auth table full');
+      return void c.destroy(); // table full of fresh handshakes: refuse the newcomer
+    }
     if (decision === 'evict' && first) {
       unauthed.delete(first[0]); // not waiting for its close event, or a burst could overfill the table
+      note('stale pre-auth connection evicted');
       first[0].destroy();
     }
     unauthed.set(c, Date.now());
     const settle = () => unauthed.delete(c);
     c.setEncoding('utf8');
-    const deadline = setTimeout(() => !authed && c.destroy(), AUTH_MS);
-    c.on('error', () => {});
+    const deadline = setTimeout(() => {
+      if (authed) return;
+      note('handshake timed out');
+      c.destroy();
+    }, AUTH_MS);
+    c.on('error', (e) => note('socket error', e.message));
     c.write(JSON.stringify({ n: hostNonce }) + '\n');
     c.on('close', () => {
       settle();
@@ -157,8 +180,10 @@ function main(): void {
         }
         if (typeof f !== 'object' || f === null) continue;
         if (!authed) {
-          if (typeof f.n !== 'string' || !sameProof(f.a, proof(secret, 'runner', hostNonce, f.n, cfg.pipe)))
+          if (typeof f.n !== 'string' || !sameProof(f.a, proof(secret, 'runner', hostNonce, f.n, cfg.pipe))) {
+            note('runner proof rejected');
             return void c.destroy();
+          }
           authed = true;
           settle();
           clearTimeout(deadline);

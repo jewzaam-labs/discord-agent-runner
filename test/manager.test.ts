@@ -16,11 +16,11 @@ class FakeProc extends EventEmitter {
   detach() {}
 }
 
-function setup() {
+function setup(queue: { text: string }[] = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dar-mgr-'));
   const host = { sessionId: 'sid', pid: 42, startTime: 'x', owner: 'me', pipe: path.join(dir, 'none.sock'), gen: 'g' };
   const rec = { key: 'k1', sessionId: 'sid', model: 'sonnet', cwd: dir, appendSystemPrompt: '', started: true, host };
-  fs.writeFileSync(path.join(dir, 'sessions.json'), JSON.stringify({ version: 1, sessions: [{ ...rec, queue: [] }] }));
+  fs.writeFileSync(path.join(dir, 'sessions.json'), JSON.stringify({ version: 1, sessions: [{ ...rec, queue }] }));
   fs.mkdirSync(path.join(dir, 'hosts'));
   fs.writeFileSync(secretPath(dir, 'sid', 'g'), 's');
   const launches: boolean[] = [];
@@ -116,6 +116,20 @@ test('host alive: reattach instead of launching, and the queue is delivered to i
     async () => {
       t.m.message('k1', { text: 'hi' });
       await waitUntil(() => t.s.live && t.s.rec.queue.length === 0);
+      assert.deepEqual(t.launches, []);
+      t.s.detach();
+    },
+  );
+});
+
+test('a reattach delivers messages that were queued before the restart, in order', async () => {
+  const t = setup([{ text: 'first' }, { text: 'second' }]);
+  await withLookup(
+    () => Promise.resolve({ startTime: 'x', owner: 'me' }),
+    async () => {
+      await t.m.reattachAll();
+      assert.ok(t.s.live);
+      assert.deepEqual(t.s.rec.queue, []);
       assert.deepEqual(t.launches, []);
       t.s.detach();
     },
