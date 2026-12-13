@@ -8,3 +8,19 @@ export const proof = (secret: string, n: string, role: 'runner' | 'host') =>
 const digest = (s: string) => createHash('sha256').update(s).digest();
 /** Constant-time comparison of two proofs of any length. */
 export const sameProof = (a: unknown, b: string) => typeof a === 'string' && timingSafeEqual(digest(a), digest(b));
+
+/**
+ * Admission decision for a new unauthenticated connection, given the connect time of the oldest pending one.
+ * Full table: evict the oldest only if it has waited longer than `evictMs` (a real runner finishes the handshake in
+ * milliseconds), otherwise refuse the newcomer, so neither strangers nor eviction can displace a real runner.
+ */
+export function preauthAdmit(
+  pending: number,
+  oldestSince: number | undefined,
+  now: number,
+  max: number,
+  evictMs: number,
+): 'admit' | 'evict' | 'refuse' {
+  if (pending < max || oldestSince === undefined) return 'admit';
+  return now - oldestSince < evictMs ? 'refuse' : 'evict';
+}
