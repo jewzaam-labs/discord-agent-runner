@@ -359,6 +359,7 @@ export class Session {
       if (this.proc !== proc) return;
       this.stderr = tail(this.stderr + d, 4000);
       this.log('claude stderr', stderrSummary(d), 'warn');
+      this.deps.hostNote(this, 'stderr', d.trimEnd());
     });
     proc.on('info', () => this.proc === proc && this.deps.save());
     proc.on('close', (code: number) => this.closed(proc, `exit code ${code}${proc.reason ? ` (${proc.reason})` : ''}`));

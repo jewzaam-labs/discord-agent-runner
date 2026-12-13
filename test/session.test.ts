@@ -598,7 +598,10 @@ second line
   assert.ok(!JSON.stringify(r).includes('SECRET'));
   assert.deepEqual(
     t.notes,
-    [{ label: 'turn error', detail: `${'b'.repeat(200)}\nSECRET` }],
+    [
+      { label: 'stderr', detail: `  ${'e'.repeat(600)}\nsecond line` },
+      { label: 'turn error', detail: `${'b'.repeat(200)}\nSECRET` },
+    ],
     'full text to the host log',
   );
 });
