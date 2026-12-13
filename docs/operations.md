@@ -50,6 +50,8 @@ The hub reads `token` from the config folder, on the same machine. To rotate it:
 
 `runner.log` in the state folder, one JSON object per line: `logId` (increasing), `t`, `level`, `msg`, and `key`, `sessionId`, `seq` for session entries, plus `detail` (stderr and exit codes live here, never in events). A `session.error` event carries `logRef`: the `logId` of the entry. Find it with `grep '"logId":123,' runner.log` and read the neighbouring lines.
 
+Retention: `runner.log` rotates at 10 MB to `runner.log.1` (newest) through `runner.log.5`; the oldest is deleted, so at most about 60 MB is kept. `logId` keeps increasing across rotations and restarts, so a `logRef` may point into a numbered file (`grep` them all) or, for old entries, nowhere.
+
 ## Troubleshooting
 
 | Symptom                                                      | Cause and fix                                                                                                                                                                                                                               |

@@ -73,13 +73,13 @@ test('the host pipe name carries 128 random bits and the host refuses a runner t
 });
 
 /** A scripted host: expects the runner's proof for `secret` and proves itself with `hostSecret`; records what the runner sends. */
-async function fakeHost(secret: string, hostSecret: string) {
+async function fakeHost(secret: string, hostSecret: string, junk = '') {
   const pipe = isWin ? `\\\\.\\pipe\\dar-fake-${nonce()}` : path.join(h.tmp, `fake-${nonce().slice(0, 8)}.sock`);
   const got: string[] = [];
   const server = net.createServer((c) => {
     c.setEncoding('utf8');
     const n = nonce();
-    c.write(JSON.stringify({ n }) + '\n');
+    c.write(junk + JSON.stringify({ n }) + '\n');
     let buf = '';
     c.on('data', (d: string) => {
       buf += d;
@@ -90,7 +90,7 @@ async function fakeHost(secret: string, hostSecret: string) {
         if (f.n) {
           assert.equal(f.a, proof(secret, 'runner', n, f.n, pipe));
           c.write(JSON.stringify({ a: proof(hostSecret, 'host', n, f.n, pipe) }) + '\n');
-          c.write(JSON.stringify({ o: 'from-host' }) + '\n');
+          c.write(junk + JSON.stringify({ o: 'from-host' }) + '\n');
         }
       }
     });
@@ -125,6 +125,72 @@ test('a host that proves the secret gets the queued input and its output is deli
   await waitUntil(() => f.got.some((g) => g.includes('queued')));
   p.detach();
   f.close();
+});
+
+test('the runner skips null and number frames from the host, before and after the handshake', async () => {
+  const f = await fakeHost('s4', 's4', 'null\n7\n');
+  const p = new HostProc(f.host, 's4', 600);
+  assert.equal(await new Promise<string>((r) => p.once('out', r)), 'from-host');
+  p.detach();
+  f.close();
+});
+
+test('the host skips null and number frames from a runner, before and after the handshake', async () => {
+  const dir = fs.mkdtempSync(path.join(h.tmp, 'nf-'));
+  const pipe = isWin ? `\\\\.\\pipe\\dar-nf-${nonce()}` : path.join(dir, 'h.sock');
+  const secretFile = path.join(dir, 'secret');
+  fs.writeFileSync(secretFile, 'nf-secret');
+  const cfg = path.join(dir, 'cfg.json');
+  fs.writeFileSync(
+    cfg,
+    JSON.stringify({
+      file: process.execPath,
+      args: [FAKE, '--session-id', randomUUID()],
+      cwd: dir,
+      pipe,
+      secretFile,
+      capBytes: 1e6,
+    }),
+  );
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../src/host.ts', import.meta.url)), cfg], {
+    stdio: 'ignore',
+    env: { ...process.env, FAKE_STATE_DIR: path.join(dir, 'fake') },
+  });
+  try {
+    let c!: net.Socket;
+    await waitUntil(
+      () =>
+        new Promise<boolean>((r) => {
+          c = net.connect(pipe, () => r(true));
+          c.on('error', () => r(false));
+        }),
+      10000,
+    );
+    c.setEncoding('utf8');
+    c.on('error', () => {});
+    let all = '';
+    let done = false;
+    c.on('data', (d: string) => {
+      all += d;
+      const first = all.split('\n')[0]!;
+      if (!done && first.startsWith('{"n"') && all.endsWith('\n')) {
+        done = true;
+        const rn = nonce();
+        c.write('null\n5\n'); // pre-auth: must not kill the connection
+        c.write(
+          JSON.stringify({ a: proof('nf-secret', 'runner', (JSON.parse(first) as { n: string }).n, rn, pipe), n: rn }) +
+            '\n',
+        );
+      }
+    });
+    await waitUntil(() => all.includes('"r":1'), 10000);
+    c.write('null\n5\n' + JSON.stringify({ i: userMessage('BIG 3') }) + '\n'); // post-auth: skipped, input still served
+    await waitUntil(() => (all.match(/€/g) ?? []).length >= 3, 10000);
+    assert.equal(child.exitCode, null);
+    c.destroy();
+  } finally {
+    child.kill();
+  }
 });
 
 test('a host that is not the process we started is a crashed session', async () => {

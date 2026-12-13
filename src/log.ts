@@ -9,6 +9,10 @@ export interface LogFields {
   [k: string]: unknown;
 }
 
+export const MAX_BYTES = 10 * 1024 * 1024;
+const KEEP = 5;
+const TAIL_BYTES = 64 * 1024;
+
 export class Logger {
   file: string;
   last = 0;
@@ -16,18 +20,40 @@ export class Logger {
   constructor(dir: string, quiet = false) {
     this.file = path.join(dir, 'runner.log');
     this.quiet = quiet;
-    try {
-      // The newest entries hold the highest id, except that a reserved id may be written after its successors.
-      const text = fs.readFileSync(this.file, 'utf8');
-      for (const l of text.slice(-256 * 1024).split('\n')) {
+    // The newest entries hold the highest id, except that a reserved id may be written after its successors.
+    // runner.log.1 is read too: a restart right after a rotation finds runner.log empty.
+    for (const f of [this.file, `${this.file}.1`]) {
+      try {
+        const fd = fs.openSync(f, 'r');
         try {
-          this.last = Math.max(this.last, (JSON.parse(l) as { logId?: number }).logId ?? 0);
-        } catch {
-          /* torn line */
+          const len = Math.min(fs.fstatSync(fd).size, TAIL_BYTES);
+          const b = Buffer.alloc(len);
+          fs.readSync(fd, b, 0, len, fs.fstatSync(fd).size - len);
+          for (const l of b.toString('utf8').split('\n')) {
+            try {
+              this.last = Math.max(this.last, (JSON.parse(l) as { logId?: number }).logId ?? 0);
+            } catch {
+              /* torn line */
+            }
+          }
+        } finally {
+          fs.closeSync(fd);
         }
+      } catch {
+        /* missing file */
       }
+    }
+  }
+
+  private rotate(): void {
+    try {
+      if (fs.statSync(this.file).size < MAX_BYTES) return;
+      fs.rmSync(`${this.file}.${KEEP}`, { force: true });
+      for (let i = KEEP - 1; i >= 1; i--)
+        if (fs.existsSync(`${this.file}.${i}`)) fs.renameSync(`${this.file}.${i}`, `${this.file}.${i + 1}`);
+      fs.renameSync(this.file, `${this.file}.1`);
     } catch {
-      /* first start */
+      /* missing file or rotation failure: keep appending */
     }
   }
 
@@ -38,6 +64,7 @@ export class Logger {
 
   write(level: 'info' | 'warn' | 'error', msg: string, fields: LogFields = {}, logId = this.reserve()): number {
     const entry = { logId, t: new Date().toISOString(), level, msg, ...fields };
+    this.rotate();
     try {
       fs.appendFileSync(this.file, JSON.stringify(entry) + '\n', { mode: 0o600 });
     } catch (e) {

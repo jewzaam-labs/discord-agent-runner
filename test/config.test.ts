@@ -27,6 +27,9 @@ test('invalid values are refused with the key name', () => {
   assert.throws(() => parseConfig({ allowedRoots: ['relative'] }), /"allowedRoots"/);
   assert.throws(() => parseConfig({ claudeFlags: [1] }), /"claudeFlags"/);
   assert.throws(() => parseConfig({ model: 'a b' }), /"model"/);
+  assert.throws(() => parseConfig({ model: '--x' }), /"model"/);
+  assert.throws(() => parseConfig({ model: '.x' }), /"model"/);
+  assert.equal(parseConfig({ model: 'claude-opus-4.5[1m]' }).model, 'claude-opus-4.5[1m]');
   assert.throws(() => parseConfig({ idleMinutes: 0 }), /"idleMinutes"/);
 });
 
