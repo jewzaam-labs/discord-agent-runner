@@ -52,6 +52,7 @@ export class Manager {
           return { ok: false, reason: (e as Error).message };
         }
       },
+      recheckHost: (s) => void this.recheckHost(s),
       settled: () => this.settled(),
       save: () => this.save(),
       log: (msg, fields, level = 'info') => void o.logger.write(level, msg, fields),
@@ -195,35 +196,55 @@ export class Manager {
 
   /** Reattach to the hosts that survived a runner restart; a host that is not the one we started counts as a crashed session. */
   async reattachAll(): Promise<void> {
-    await Promise.all(
-      [...this.sessions.values()].map(async (s) => {
-        const host = s.rec.host;
-        if (!host) return;
-        let proc: Proc | null;
-        try {
-          proc = await reattachHost(this.o.stateDir, host, this.o.owner, this.hostLog(s));
-        } catch (e) {
-          // Unknown, not gone: keep the host record; the next start (or settle) tries again.
-          this.o.logger.write('warn', 'host lookup failed; keeping the host record', {
-            key: s.key,
-            sessionId: s.rec.sessionId,
-            detail: (e as Error).message,
-          });
-          return;
-        }
-        if (proc) {
-          s.attach(proc);
-          this.o.logger.write('info', 'reattached host', { key: s.key, sessionId: s.rec.sessionId });
-        } else {
-          s.rec.host = null;
-          delete s.rec.ask; // the question died with the process
-          this.fail(s, 'crashed', 'session host is gone or is not the process that was started');
-          s.touch();
-        }
-      }),
-    );
+    await Promise.all([...this.sessions.values()].map((s) => this.reattachOne(s)));
     this.save();
     this.settled();
+  }
+
+  private async reattachOne(s: Session): Promise<void> {
+    const host = s.rec.host;
+    if (!host) return;
+    let proc: Proc | null;
+    try {
+      proc = await reattachHost(this.o.stateDir, host, this.o.owner, this.hostLog(s));
+    } catch (e) {
+      // Unknown, not gone: keep the host record; the next start (or settle) tries again.
+      this.o.logger.write('warn', 'host lookup failed; keeping the host record', {
+        key: s.key,
+        sessionId: s.rec.sessionId,
+        detail: (e as Error).message,
+      });
+      return;
+    }
+    if (proc) {
+      s.attach(proc);
+      this.o.logger.write('info', 'reattached host', { key: s.key, sessionId: s.rec.sessionId });
+    } else {
+      s.rec.host = null;
+      delete s.rec.ask; // the question died with the process
+      this.fail(s, 'crashed', 'session host is gone or is not the process that was started');
+      s.touch();
+    }
+  }
+
+  private rechecking = new Set<string>();
+  /** A message found a recorded host without a connection: retry the reattach; launch only once the host is known gone. */
+  private async recheckHost(s: Session): Promise<void> {
+    if (this.rechecking.has(s.key)) return;
+    this.rechecking.add(s.key);
+    try {
+      await this.reattachOne(s);
+    } finally {
+      this.rechecking.delete(s.key);
+    }
+    this.save();
+    if (s.rec.host && !s.live) {
+      this.o.logger.write('warn', 'host state still unknown; not launching a second host, messages stay queued', {
+        key: s.key,
+        sessionId: s.rec.sessionId,
+      });
+    } else if (s.live) s.flushQueue();
+    else this.settled();
   }
 
   get liveCount(): number {
