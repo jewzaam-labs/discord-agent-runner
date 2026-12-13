@@ -77,6 +77,8 @@ export interface SessionDeps {
   checkFile(p: string): { ok: true; path: string } | { ok: false; reason: string };
   /** A host is recorded but not attached (its reattach failed): re-check it; the caller keeps the message queued meanwhile. */
   recheckHost(s: Session): void;
+  /** Kill a recorded host that is not attached (pid-verified; its secret is kept until it is gone). */
+  killHost(s: Session, host: HostRecord): void;
   /** A slot may have become free or evictable. */
   settled(): void;
   save(): void;
@@ -316,6 +318,8 @@ export class Session {
     this.interrupting = false;
     this.pending = [];
     this.held = null;
+    // An unattached host (its reattach failed) has no Proc: kill it by pid, never just forget it.
+    if (!p && this.rec.host) this.deps.killHost(this, this.rec.host);
     this.rec.host = null;
     p?.kill();
   }

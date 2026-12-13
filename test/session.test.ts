@@ -36,6 +36,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
   const saves: number[] = []; // queue length at each save
   let settled = 0;
   let rechecks = 0;
+  const killed: number[] = [];
   const deps: SessionDeps = {
     emit: (_k, type, fields) => void events.push({ type, ...fields }),
     launch: (_s, resume) => {
@@ -50,6 +51,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
     checkFile: (p) =>
       p.startsWith('/ok') ? { ok: true, path: p } : { ok: false, reason: 'outside the allowed roots' },
     recheckHost: () => void rechecks++,
+    killHost: (_s, host) => void killed.push(host.pid),
     settled: () => void settled++,
     save: () => void saves.push(rec.queue.length),
     log: (msg, fields, level) => void logs.push({ msg, level, ...fields }),
@@ -84,6 +86,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
     types,
     settled: () => settled,
     rechecks: () => rechecks,
+    killed,
     proc: () => procs.at(-1)!,
   };
 }
@@ -617,4 +620,21 @@ test('a recorded host without a connection: deliver does not launch a second hos
   assert.deepEqual(t.launches, []);
   assert.equal(t.s.rec.queue.length, 1, 'message stays queued');
   assert.equal(t.rechecks(), 1);
+});
+
+test('stop on a recorded but unattached host kills it by pid before forgetting it', () => {
+  const t = setup({ started: true, host: { sessionId: 's', pid: 7, startTime: '1', owner: 'me', pipe: 'p' } });
+  t.s.stop();
+  assert.deepEqual(t.killed, [7]);
+  assert.equal(t.s.rec.host, null);
+  t.s.stop();
+  assert.deepEqual(t.killed, [7], 'nothing left to kill');
+});
+
+test('stop on an attached host kills through the connection, not by pid', () => {
+  const t = setup({ started: true });
+  t.s.rec.queue.push({ text: 'hi' });
+  t.s.flushQueue();
+  t.s.stop();
+  assert.deepEqual(t.killed, []);
 });
