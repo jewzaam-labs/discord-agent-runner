@@ -7,7 +7,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nonce, proof, sameProof } from './handshake.ts';
-import { isWin, processInfo } from './platform.ts';
+import { isWin, killTree, processInfo } from './platform.ts';
 
 export interface HostRecord {
   sessionId: string;
@@ -41,6 +41,8 @@ export const hostsDir = (state: string) => path.join(state, 'hosts');
 export const hostLogPath = (state: string, sessionId: string) => path.join(hostsDir(state), `${sessionId}.log`);
 export type HostLog = (msg: string, fields: Record<string, unknown>) => void;
 export const secretPath = (state: string, sessionId: string) => path.join(hostsDir(state), `${sessionId}.secret`);
+/** Secret files whose host is still being killed by pid: removeHostFiles must leave them until the host is gone. */
+const killing = new Set<string>();
 
 // Unique per host start (128 random bits): a restarted session must never reach the old host that is still dying.
 // The name is not a secret on Windows (local users can enumerate pipes); the HMAC handshake protects the host and the
@@ -55,20 +57,24 @@ const endpoint = (state: string, sessionId: string) => {
 export class HostProc extends EventEmitter implements Proc {
   host: HostRecord;
   private sock: net.Socket | null = null;
+  private conn: net.Socket | null = null; // the current attempt, authenticated or not
   private queue: string[] = [];
   private closed = false;
   private hello = false;
   ready?: Promise<void>;
   reason?: string;
   private log?: HostLog;
-  constructor(host: HostRecord, secret: string, retryMs: number, log?: HostLog) {
+  private stateDir?: string;
+  constructor(host: HostRecord, secret: string, retryMs: number, log?: HostLog, stateDir?: string) {
     super();
     this.host = host;
+    this.stateDir = stateDir;
     this.log = log;
     const t0 = Date.now();
     const attempt = () => {
       if (this.closed) return;
       const s = net.connect(host.pipe);
+      this.conn = s;
       s.setEncoding('utf8'); // streaming decoder
       let buf = '';
       let up = false;
@@ -147,7 +153,38 @@ export class HostProc extends EventEmitter implements Proc {
     this.send({ i: s });
   }
   kill() {
-    this.send({ k: 1 });
+    if (this.sock?.writable) return this.send({ k: 1 });
+    // Not connected (never handshook, or already closed): the host would never hear a queued request, so kill it by pid.
+    this.closed = true;
+    this.conn?.destroy();
+    void this.killByPid();
+  }
+  /** Kill the host tree if the pid is still the host we recorded; the secret goes only once it is gone or the pid is not ours. */
+  private async killByPid() {
+    const secret = this.stateDir ? secretPath(this.stateDir, this.host.sessionId) : null;
+    if (secret) killing.add(secret); // stays set unless the host is confirmed gone
+    await this.ready?.catch(() => {});
+    const { pid, startTime, owner } = this.host;
+    const same = async () => {
+      const i = await processInfo(pid).catch(() => null);
+      return !!i && !!startTime && i.startTime === startTime && i.owner === owner;
+    };
+    let gone = false;
+    if (!(await same())) {
+      gone = !!startTime || !(await processInfo(pid).catch(() => null)); // no recorded identity: only "no such pid" counts
+      if (!gone) this.log?.('host identity unknown; not killing by pid, secret kept', { hostPid: pid });
+    } else {
+      killTree(pid, (m) => this.log?.(`kill of host pid ${pid} failed: ${m}`, { hostPid: pid }));
+      for (let i = 0; i < 50 && !gone; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        gone = !(await same());
+      }
+      if (!gone) this.log?.('host still running after kill; secret kept', { hostPid: pid });
+    }
+    if (gone && secret) {
+      killing.delete(secret);
+      fs.rmSync(secret, { force: true });
+    }
   }
   /** Drop the connection; claude keeps running under its host. */
   detach() {
@@ -204,7 +241,7 @@ export function startHost(o: StartOptions): Proc {
   }
   child.unref();
   const host: HostRecord = { sessionId: o.sessionId, pid: child.pid ?? 0, startTime: null, owner: null, pipe };
-  const proc = new HostProc(host, secret, 10000, o.log);
+  const proc = new HostProc(host, secret, 10000, o.log, o.stateDir);
   child.on('error', (e) => {
     proc.note(`host spawn: ${e.message}`);
     proc.finish(-1);
@@ -247,9 +284,10 @@ export async function reattachHost(
   } catch {
     return refuse('secret file missing');
   }
-  return new HostProc(host, secret, 3000, log);
+  return new HostProc(host, secret, 3000, log, stateDir);
 }
 
 export function removeHostFiles(stateDir: string, sessionId: string): void {
-  fs.rmSync(secretPath(stateDir, sessionId), { force: true });
+  const f = secretPath(stateDir, sessionId);
+  if (!killing.has(f)) fs.rmSync(f, { force: true });
 }

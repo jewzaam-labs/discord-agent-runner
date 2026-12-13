@@ -267,6 +267,7 @@ export class Session {
     this.retried = true;
     this.resuming = true;
     this.wire(proc);
+    this.sawOutput = true; // a reattached session is past its start phase: a later crash is crashed/exited, not resume_failed
     this.procCost = this.rec.procCost = cost; // wire() starts a new process at 0; this one is the same process
     if (rec0) this.setAsk(rec0.question, rec0.input);
     proc.on('hello', (h: Hello) => {

@@ -18,6 +18,8 @@ Install, configure, run and debug the runner on the machine that hosts Claude Co
 
 State folder contents: `sessions.json` (key to session map, host records, queued messages), `events.jsonl` (replay buffer), `runner.log` (JSON lines), `hosts/` (per-session secrets, Unix sockets), `prompts/` (appended system prompt per session).
 
+`sessions.json` schema contract: `{ "version": 1, "sessions": [record, ...] }`. Unknown extra fields are ignored. A record that is invalid is skipped with a warn log (its `key` if present); the rest still load. A file without `version` is read as version 1. A file with a higher `version` is copied to `sessions.json.newer-<ts>`, not loaded, and never overwritten (saves are refused and logged as errors) until a runner that understands it is started. A file that is not valid JSON is copied to `sessions.json.bad-<ts>` and the runner starts empty.
+
 ## Configure
 
 Start the runner once (`npm start`); it writes `config.json` with the defaults and a `token`. Stop it, edit `config.json` (keys in the README), start again. Typical settings:
