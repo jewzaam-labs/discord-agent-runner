@@ -203,10 +203,19 @@ export function startHost(o: StartOptions): Proc {
     proc.note(`host spawn: ${e.message}`);
     proc.finish(-1);
   });
-  proc.ready = processInfo(host.pid).then((i) => {
-    if (i) Object.assign(host, i);
-    proc.emit('info');
-  });
+  proc.ready = processInfo(host.pid)
+    .catch((e: unknown) => {
+      o.log?.('host identity lookup failed', { hostPid: host.pid, detail: String((e as Error)?.message ?? e) });
+      return null;
+    })
+    .then((i) => {
+      if (i) Object.assign(host, i);
+      else
+        o.log?.('host identity lookup returned nothing; reattach after a runner restart will fail', {
+          hostPid: host.pid,
+        });
+      proc.emit('info');
+    });
   return proc;
 }
 
@@ -218,12 +227,19 @@ export async function reattachHost(
   log?: HostLog,
 ): Promise<Proc | null> {
   const info = await processInfo(host.pid);
-  if (!info || !host.startTime || info.startTime !== host.startTime || info.owner !== me.toLowerCase()) return null;
+  const refuse = (check: string): null => {
+    log?.('reattach refused', { hostPid: host.pid, check });
+    return null;
+  };
+  if (!host.startTime) return refuse('missing identity (no recorded start time)');
+  if (!info) return refuse('host pid is gone');
+  if (info.startTime !== host.startTime) return refuse('pid reused (start time differs)');
+  if (info.owner !== me.toLowerCase()) return refuse('owner mismatch');
   let secret: string;
   try {
     secret = fs.readFileSync(secretPath(stateDir, host.sessionId), 'utf8').trim();
   } catch {
-    return null;
+    return refuse('secret file missing');
   }
   return new HostProc(host, secret, 3000, log);
 }

@@ -28,26 +28,32 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
   const streams = new Set<http.ServerResponse>();
   let sseDropped = 0;
 
-  const send = (res: http.ServerResponse, status: number, body?: unknown) => {
+  const send = (res: http.ServerResponse, status: number, body?: unknown, close = false) => {
     if (res.headersSent) return;
     const data = body === undefined ? '' : JSON.stringify(body);
     res.writeHead(status, {
       'content-type': 'application/json; charset=utf-8',
       'content-length': Buffer.byteLength(data),
       'cache-control': 'no-store',
+      ...(close ? { connection: 'close' } : {}),
     });
-    res.end(data);
+    // the unread request body is abandoned: close the socket only after the response is flushed
+    res.end(data, close ? () => res.socket?.destroySoon() : undefined);
   };
 
   const readBody = (req: http.IncomingMessage): Promise<unknown> =>
     new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
       let n = 0;
+      let over = false;
       req.on('data', (c: Buffer) => {
+        if (over) return;
         n += c.length;
         if (n > MAX_BODY) {
-          reject(new RunnerError(400, 'body too large'));
-          req.destroy();
+          over = true;
+          chunks.length = 0;
+          req.resume(); // discard the rest, so closing the socket later does not reset the connection before the 413 is read
+          reject(new RunnerError(413, 'body too large'));
         } else chunks.push(c);
       });
       req.on('end', () => {
@@ -178,9 +184,14 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
 
   const listener = (req: http.IncomingMessage, res: http.ServerResponse) => {
     handle(req, res).catch((e: unknown) => {
-      if (e instanceof RunnerError) return send(res, e.status, { error: e.message });
+      if (e instanceof RunnerError) return send(res, e.status, { error: e.message }, e.status === 413);
       send(res, 500, { error: 'internal error' }); // details stay out of responses
-      manager.o.logger.write('error', 'request failed', { detail: String((e as Error)?.stack ?? e) });
+      manager.o.logger.write('error', 'request failed', {
+        method: req.method,
+        path: (req.url ?? '').split('?')[0],
+        remote: req.socket.remoteAddress,
+        detail: String((e as Error)?.stack ?? e),
+      });
     });
   };
 

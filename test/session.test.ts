@@ -460,3 +460,18 @@ test('a failed delivery from flushQueue keeps the message queued and announces t
   assert.equal((last?.session as { queued: number }).queued, 2);
   assert.equal(t.saves.at(-1), 2, 'saved state still holds both');
 });
+
+test('attach keeps the per-process cost baseline: the first result after a reattach is a delta', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().out(result({ total_cost_usd: 2 }));
+  assert.equal(t.s.rec.procCost, 2);
+  // runner restart: a new Session over the persisted record, attached to the same host
+  const u = setup({ ...t.s.rec });
+  const p = new FakeProc();
+  u.s.attach(p);
+  p.emit('hello', { busy: true, pid: 9, claudePid: 10 });
+  p.out(result({ total_cost_usd: 2.5 }));
+  assert.equal(u.events.find((e) => e.type === 'turn.finished')?.costUsd, 0.5);
+  assert.equal(u.s.rec.procCost, 2.5);
+});
