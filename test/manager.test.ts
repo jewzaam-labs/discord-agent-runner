@@ -86,3 +86,47 @@ test('host alive: reattach instead of launching, and the queue is delivered to i
     },
   );
 });
+
+test('at the cap a failed launch leaves the idle session live; a successful one evicts it afterwards', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dar-mgr-'));
+  const rec = (key: string) => ({
+    key,
+    sessionId: key,
+    model: 'sonnet',
+    cwd: dir,
+    appendSystemPrompt: '',
+    started: false,
+    queue: [],
+  });
+  fs.writeFileSync(
+    path.join(dir, 'sessions.json'),
+    JSON.stringify({ version: 1, sessions: [rec('idle'), rec('new')] }),
+  );
+  fs.mkdirSync(path.join(dir, 'hosts'));
+  let fail = false;
+  const m = new Manager({
+    config: { cap: 1, idleMinutes: 1 },
+    store: { append: () => ({ seq: 1 }) },
+    logger: { write: () => 1, reserve: () => 1 },
+    policy: {},
+    stateDir: dir,
+    owner: 'me',
+    launch: (s: { key: string }) => {
+      if (s.key === 'new' && fail) throw new Error('boom');
+      return new FakeProc() as unknown as Proc;
+    },
+  } as unknown as ConstructorParameters<typeof Manager>[0]);
+  m.message('idle', { text: 'hi' });
+  const idle = m.get('idle');
+  idle.turn = false; // idle: live with no turn running
+  assert.equal(idle.state, 'stopped');
+  fail = true;
+  m.message('new', { text: 'x' });
+  assert.ok(!m.get('new').live);
+  assert.ok(idle.live, 'failed launch must not evict the idle session');
+  fail = false;
+  m.settled();
+  assert.ok(m.get('new').live);
+  assert.ok(!idle.live, 'evicted once the new launch succeeded');
+  m.killAll();
+});

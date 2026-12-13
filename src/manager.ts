@@ -255,15 +255,23 @@ export class Manager {
 
   // ---- cap and queue
 
-  private slot(): boolean {
+  /**
+   * Side-effect free: `true` = a slot is free, a Session = the idle victim that would be evicted, `false` = none.
+   * The caller evicts the victim only after the new session's launch succeeded (evictFor), so a failed launch leaves
+   * the idle session untouched. Between the spawn and the eviction the cap is exceeded by one, briefly.
+   */
+  private slot(): Session | boolean {
     if (this.liveCount < this.o.config.cap) return true;
     let victim: Session | undefined;
     for (const s of this.sessions.values()) {
       if (s.live && s.state === 'stopped' && (!victim || (s.lastActivityAt ?? '') < (victim.lastActivityAt ?? '')))
         victim = s;
     }
-    victim?.evict();
-    return !!victim;
+    return victim ?? false;
+  }
+
+  private evictFor(s: Session, slot: Session | boolean): void {
+    if (typeof slot === 'object' && s.live && slot.live && slot.state === 'stopped') slot.evict();
   }
 
   /** A slot may be free: start waiting sessions in arrival order. Also sweeps secrets of sessions without a host. */
@@ -275,9 +283,11 @@ export class Manager {
         this.waiting.shift();
         continue;
       }
-      if (!this.slot()) break;
+      const slot = this.slot();
+      if (!slot) break;
       this.waiting.shift();
       s.flushQueue();
+      this.evictFor(s, slot);
       if (s.rec.queue.length && !s.live) failed.push(s.key);
     }
     for (const k of failed) if (!this.waiting.includes(k)) this.waiting.push(k);
@@ -404,13 +414,15 @@ export class Manager {
     }
     s.rec.lastUserMessageAt = new Date().toISOString();
     // A failed delivery (launch error) is queued like a message that found no slot: nothing is dropped.
-    const canTry = s.live || (!s.rec.queue.length && this.slot());
+    const slot = s.live || (!s.rec.queue.length && this.slot());
+    const canTry = !!slot;
+    const wasLive = s.live;
     if (!(canTry && s.deliver(text))) {
       s.enqueue(text);
       if (!this.waiting.includes(key)) this.waiting.push(key);
       // Only a message that found no slot may trigger a flush now; a launch that just failed waits for the next settle.
       if (!canTry) this.settled();
-    }
+    } else if (!wasLive) this.evictFor(s, slot);
     this.save();
     return s.rec.queue.length;
   }
