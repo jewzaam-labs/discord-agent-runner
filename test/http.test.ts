@@ -424,10 +424,14 @@ test('an oversized request body gets 413 and the connection is closed', async ()
           headers: { authorization: `Bearer ${h.runner.token}`, 'content-length': big.length },
         },
         (res) => {
+          // status and headers are known now; the body may never end if the server closes while we are still writing
+          res.on('error', () => {});
           res.resume();
-          res.on('end', () => resolve({ status: res.statusCode ?? 0, closed: res.headers.connection }));
+          resolve({ status: res.statusCode ?? 0, closed: res.headers.connection });
         },
       );
+      // a reset before any response must fail the test, not leave it waiting forever
+      req.on('close', () => reject(new Error('connection closed before a response')));
       req.on('error', (e) => {
         // the server may reset after the 413 while we are still writing; the response event fires first when it arrived
         if ((e as NodeJS.ErrnoException).code !== 'ECONNRESET' && (e as NodeJS.ErrnoException).code !== 'EPIPE')
