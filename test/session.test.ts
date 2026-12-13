@@ -48,7 +48,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
       p.startsWith('/ok') ? { ok: true, path: p } : { ok: false, reason: 'outside the allowed roots' },
     settled: () => void settled++,
     save: () => void saves.push(rec.queue.length),
-    log: (msg, fields) => void logs.push({ msg, ...fields }),
+    log: (msg, fields, level) => void logs.push({ msg, level, ...fields }),
     idleMs,
   };
   const rec: SessionRecord = {
@@ -526,4 +526,30 @@ test('an open question is persisted, restored by attach, and /answer works after
   assert.equal(u.s.answer(requestId, { Q: 'a' }), true);
   assert.equal(u.s.rec.ask, undefined, 'cleared once answered');
   assert.equal(u.s.view().question, null);
+});
+
+test('a restarted idle session is torn down after the idle timeout', async () => {
+  const t = setup({ started: true }, 30);
+  t.s.deliver('x');
+  t.proc().out(result());
+  t.s.restart();
+  assert.equal(t.s.live, true);
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(t.s.live, false);
+});
+
+test('claude stderr chunks and error results are logged at warn with key and sessionId', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().emit(
+    'err',
+    `  ${'e'.repeat(600)}
+`,
+  );
+  const err = t.logs.find((l) => l.msg === 'claude stderr')!;
+  assert.deepEqual([err.level, err.key, err.sessionId, (err.text as string).length], ['warn', 'k', 's', 500]);
+  t.proc().out({ ...result(), subtype: 'error_max_turns', is_error: true, result: 'SECRET' });
+  const r = t.logs.find((l) => l.msg === 'turn ended in error')!;
+  assert.deepEqual([r.level, r.key, r.sessionId, r.subtype, r.is_error], ['warn', 'k', 's', 'error_max_turns', true]);
+  assert.ok(!JSON.stringify(r).includes('SECRET'));
 });

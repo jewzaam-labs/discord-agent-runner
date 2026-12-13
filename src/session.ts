@@ -73,8 +73,8 @@ export interface SessionDeps {
   /** A slot may have become free or evictable. */
   settled(): void;
   save(): void;
-  /** Info entry in the local log. */
-  log(msg: string, fields: Record<string, unknown>): void;
+  /** Entry in the local log (info unless a level is given). */
+  log(msg: string, fields: Record<string, unknown>, level?: 'info' | 'warn'): void;
   idleMs: number;
 }
 
@@ -247,7 +247,7 @@ export class Session {
     this.rec.queue.unshift(...unanswered.map((text) => ({ text })));
     if (this.rec.queue.length)
       this.flushQueue(); // a failed launch leaves them queued
-    else if (this.rec.started) this.launch(true);
+    else if (this.rec.started && this.launch(true)) this.armIdle(); // nobody may ever message a restarted idle session
     this.touch();
   }
 
@@ -280,8 +280,8 @@ export class Session {
 
   // ---- internals
 
-  private log(msg: string, fields: Record<string, unknown> = {}) {
-    this.deps.log(msg, { key: this.key, sessionId: this.rec.sessionId, ...fields });
+  private log(msg: string, fields: Record<string, unknown> = {}, level?: 'info' | 'warn') {
+    this.deps.log(msg, { key: this.key, sessionId: this.rec.sessionId, ...fields }, level);
   }
 
   private write(s: string) {
@@ -339,7 +339,9 @@ export class Session {
       for (const l of this.lines.push(d)) this.line(l);
     });
     proc.on('err', (d: string) => {
-      if (this.proc === proc) this.stderr = tail(this.stderr + d, 4000);
+      if (this.proc !== proc) return;
+      this.stderr = tail(this.stderr + d, 4000);
+      this.log('claude stderr', { text: d.trim().slice(0, 500) }, 'warn');
     });
     proc.on('info', () => this.proc === proc && this.deps.save());
     proc.on('close', (code: number) => this.closed(proc, `exit code ${code}${proc.reason ? ` (${proc.reason})` : ''}`));
@@ -423,6 +425,7 @@ export class Session {
   private result(e: Msg) {
     const interrupted = this.interrupting && e.subtype === 'error_during_execution';
     const isError = !interrupted && (!!e.is_error || e.subtype !== 'success');
+    if (isError) this.log('turn ended in error', { subtype: e.subtype, is_error: !!e.is_error }, 'warn');
     this.interrupting = false;
     this.pending = [];
     const mus: Msg = e.modelUsage ?? {};

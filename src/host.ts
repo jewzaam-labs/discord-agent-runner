@@ -145,14 +145,15 @@ function main(): void {
           continue;
         }
         if (!authed) {
-          if (typeof f.n !== 'string' || !sameProof(f.a, proof(secret, hostNonce, 'runner'))) return void c.destroy();
+          if (typeof f.n !== 'string' || !sameProof(f.a, proof(secret, 'runner', hostNonce, f.n, cfg.pipe)))
+            return void c.destroy();
           authed = true;
           settle();
           clearTimeout(deadline);
           if (client) client.destroy(); // newest runner wins
           client = c;
           acked = false;
-          c.write(JSON.stringify({ a: proof(secret, f.n, 'host') }) + '\n');
+          c.write(JSON.stringify({ a: proof(secret, 'host', hostNonce, f.n, cfg.pipe) }) + '\n');
           c.write(JSON.stringify({ h: { busy, pid: process.pid, claudePid: claude.pid ?? 0, bg: lastBg } }) + '\n');
           for (const s of buffered) c.write(s + '\n');
           c.write(JSON.stringify({ r: 1 }) + '\n'); // the buffer is kept until the runner answers {ak:1}

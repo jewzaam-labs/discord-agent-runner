@@ -2,9 +2,21 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export const nonce = () => randomBytes(16).toString('hex');
-/** HMAC-SHA256(secret, nonce || role); role is 'runner' (runner proves itself) or 'host'. */
-export const proof = (secret: string, n: string, role: 'runner' | 'host') =>
-  createHmac('sha256', secret).update(n).update(role).digest('hex');
+/**
+ * HMAC-SHA256(secret, JSON [role, hostNonce, runnerNonce, endpoint]); role is 'runner' (runner proves itself) or 'host'.
+ * Both proofs bind the whole transcript (JSON array = unambiguous encoding), so neither can be replayed on another
+ * connection, role or endpoint.
+ */
+export const proof = (
+  secret: string,
+  role: 'runner' | 'host',
+  hostNonce: string,
+  runnerNonce: string,
+  endpoint: string,
+) =>
+  createHmac('sha256', secret)
+    .update(JSON.stringify([role, hostNonce, runnerNonce, endpoint]))
+    .digest('hex');
 const digest = (s: string) => createHash('sha256').update(s).digest();
 /** Constant-time comparison of two proofs of any length. */
 export const sameProof = (a: unknown, b: string) => typeof a === 'string' && timingSafeEqual(digest(a), digest(b));

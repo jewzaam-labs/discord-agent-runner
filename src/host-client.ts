@@ -72,6 +72,7 @@ export class HostProc extends EventEmitter implements Proc {
       let buf = '';
       let up = false;
       let mine = '';
+      let theirs = '';
       let stage: 'nonce' | 'proof' | 'ok' = 'nonce'; // nothing but the handshake is trusted until 'ok'
       s.on('connect', () => (up = true));
       s.on('data', (d: string) => {
@@ -88,11 +89,12 @@ export class HostProc extends EventEmitter implements Proc {
           }
           if (stage === 'nonce') {
             if (typeof f.n !== 'string') return void s.destroy();
+            theirs = f.n;
             mine = nonce();
-            s.write(JSON.stringify({ a: proof(secret, f.n, 'runner'), n: mine }) + '\n');
+            s.write(JSON.stringify({ a: proof(secret, 'runner', theirs, mine, host.pipe), n: mine }) + '\n');
             stage = 'proof';
           } else if (stage === 'proof') {
-            if (!sameProof(f.a, proof(secret, mine, 'host'))) {
+            if (!sameProof(f.a, proof(secret, 'host', theirs, mine, host.pipe))) {
               this.note('host failed authentication');
               return void s.destroy();
             }

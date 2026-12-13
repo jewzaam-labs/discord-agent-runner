@@ -25,7 +25,7 @@ export interface ManagerOptions {
   launch?: (s: Session, resume: boolean) => Proc;
 }
 
-const MODEL = /^[A-Za-z0-9._[\]-]{1,64}$/;
+const MODEL = /^[A-Za-z0-9][A-Za-z0-9._[\]-]{0,63}$/;
 const MAX_PROMPT = 512 * 1024;
 const MAX_TEXT = 1024 * 1024;
 
@@ -53,7 +53,7 @@ export class Manager {
       },
       settled: () => this.settled(),
       save: () => this.save(),
-      log: (msg, fields) => void o.logger.write('info', msg, fields),
+      log: (msg, fields, level = 'info') => void o.logger.write(level, msg, fields),
       idleMs: o.config.idleMinutes * 60 * 1000,
     };
     try {
