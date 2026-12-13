@@ -49,7 +49,7 @@ export async function startRunner(opts: RunnerOptions = {}): Promise<Runner> {
   await ensureOwnerDir(sdir);
   const policy = new PathPolicy(config.allowedRoots, config.quarantine);
   const logger = new Logger(sdir, opts.quiet);
-  const store = new EventStore(sdir);
+  const store = new EventStore(sdir, Date.now, logger);
   const me = await processInfo(process.pid);
   if (!me) throw new Error('cannot determine the identity of the runner process');
   const manager = new Manager({
@@ -70,9 +70,15 @@ export async function startRunner(opts: RunnerOptions = {}): Promise<Runner> {
   });
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : config.port;
-  const prune = setInterval(() => store.prune(), 3600 * 1000);
+  const prune = setInterval(() => {
+    try {
+      store.prune();
+    } catch (e) {
+      logger.write('warn', 'event prune failed', { detail: (e as Error).message });
+    }
+  }, 3600 * 1000);
   prune.unref();
-  logger.write('info', 'runner started', { bind: config.bindAddress, port, tls: !!config.tlsCert });
+  logger.write('info', 'runner started', { bind: config.bindAddress, port, tls: !!(config.tlsCert && config.tlsKey) });
 
   return {
     config,

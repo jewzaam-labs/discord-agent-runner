@@ -68,6 +68,7 @@ export function parseConfig(raw: unknown): Config {
   for (const k of ['tlsCert', 'tlsKey', 'sessionAccount'] as const) {
     if (c[k] !== undefined && (typeof c[k] !== 'string' || !c[k])) bad(k, 'a non-empty string');
   }
+  if (!c.tlsCert !== !c.tlsKey) throw new Error('config.json: tlsCert and tlsKey must be set together');
   if (!LOOPBACK.has(c.bindAddress) && !(c.tlsCert && c.tlsKey)) {
     throw new Error(
       `config.json: bindAddress ${c.bindAddress} is not loopback; set tlsCert and tlsKey or bind to 127.0.0.1`,

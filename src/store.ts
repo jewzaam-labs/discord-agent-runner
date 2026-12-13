@@ -2,6 +2,7 @@
 // Keeps the last 10,000 events or 24 h, whichever is more; nothing older than 7 days.
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Logger } from './log.ts';
 
 export interface RunnerEvent {
   seq: number;
@@ -20,7 +21,9 @@ export class EventStore {
   file: string;
   now: () => number;
   subscribers = new Set<(e: RunnerEvent) => void>();
-  constructor(dir: string, now: () => number = Date.now) {
+  logger?: Logger;
+  constructor(dir: string, now: () => number = Date.now, logger?: Logger) {
+    this.logger = logger;
     this.file = path.join(dir, 'events.jsonl');
     this.now = now;
     try {
@@ -42,7 +45,11 @@ export class EventStore {
   append(key: string, type: string, fields: Record<string, unknown> = {}): RunnerEvent {
     const e: RunnerEvent = { ...fields, seq: ++this.lastSeq, t: new Date(this.now()).toISOString(), key, type };
     this.events.push(e);
-    fs.appendFileSync(this.file, JSON.stringify(e) + '\n', { mode: 0o600 });
+    try {
+      fs.appendFileSync(this.file, JSON.stringify(e) + '\n', { mode: 0o600 });
+    } catch (err) {
+      this.logger?.write('warn', 'event not persisted; kept in memory', { seq: e.seq, detail: (err as Error).message });
+    }
     for (const s of this.subscribers) s(e);
     return e;
   }
@@ -64,8 +71,12 @@ export class EventStore {
     });
     if (kept.length === n) return;
     this.events = kept;
-    const tmp = this.file + '.tmp';
-    fs.writeFileSync(tmp, kept.map((e) => JSON.stringify(e) + '\n').join(''), { mode: 0o600 });
-    fs.renameSync(tmp, this.file);
+    try {
+      const tmp = this.file + '.tmp';
+      fs.writeFileSync(tmp, kept.map((e) => JSON.stringify(e) + '\n').join(''), { mode: 0o600 });
+      fs.renameSync(tmp, this.file);
+    } catch (err) {
+      this.logger?.write('warn', 'event file prune failed', { detail: (err as Error).message });
+    }
   }
 }

@@ -13,7 +13,7 @@ process.on('uncaughtException', (e) => {
 
 try {
   const runner = await startRunner();
-  const scheme = runner.config.tlsCert ? 'https' : 'http';
+  const scheme = runner.config.tlsCert && runner.config.tlsKey ? 'https' : 'http';
   process.stderr.write(`discord-agent-runner listening on ${scheme}://${runner.config.bindAddress}:${runner.port}\n`);
   let stopping = false;
   const stop = () => {

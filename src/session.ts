@@ -69,6 +69,8 @@ export interface SessionDeps {
   /** A slot may have become free or evictable. */
   settled(): void;
   save(): void;
+  /** Info entry in the local log. */
+  log(msg: string, fields: Record<string, unknown>): void;
   idleMs: number;
 }
 
@@ -160,10 +162,13 @@ export class Session {
   }
 
   /** Deliver a user message, starting or resuming the process if needed. Mid-turn sends are folded into the running turn. */
-  deliver(text: string): void {
+  deliver(text: string): boolean {
     if (!this.proc) {
       this.retried = false;
-      this.launch(this.rec.started);
+      if (!this.launch(this.rec.started)) {
+        this.touch();
+        return false;
+      }
     }
     clearTimeout(this.idleTimer);
     this.turn = true;
@@ -172,11 +177,16 @@ export class Session {
     this.write(userMessage(text));
     this.deps.emit(this.key, 'message.accepted', { messageId: randomUUID() });
     this.touch();
+    return true;
   }
 
   /** Start the process for queued messages once a slot is free. */
   flushQueue(): void {
-    for (const m of this.rec.queue.splice(0)) this.deliver(m.text);
+    // One at a time: a failed launch (reported by launch) leaves the rest queued instead of dropping them.
+    while (this.rec.queue.length) {
+      if (!this.deliver(this.rec.queue[0]!.text)) break;
+      this.rec.queue.shift();
+    }
   }
 
   interrupt(): boolean {
@@ -207,6 +217,7 @@ export class Session {
 
   /** Drop an idle process to free a slot (cap) without any event besides the state change. */
   evict(): void {
+    this.log('evicted to free a slot');
     this.teardown(false);
     this.touch();
   }
@@ -214,6 +225,7 @@ export class Session {
   /** Model or cwd changed: restart a live session with --resume. */
   restart(): void {
     if (!this.proc) return;
+    this.log('restarting after model or cwd change', { model: this.rec.model, cwd: this.rec.cwd });
     this.teardown(true);
     if (this.rec.started) this.launch(true);
     this.touch();
@@ -244,6 +256,10 @@ export class Session {
 
   // ---- internals
 
+  private log(msg: string, fields: Record<string, unknown> = {}) {
+    this.deps.log(msg, { key: this.key, sessionId: this.rec.sessionId, ...fields });
+  }
+
   private write(s: string) {
     this.proc?.write(s);
   }
@@ -270,10 +286,21 @@ export class Session {
 
   // resume=false: --session-id; true: --resume. We cannot always know which holds (a first turn that died may or may not have been
   // persisted), so closed() retries ONCE with the other flag on the matching start error.
-  private launch(resume: boolean) {
+  private launch(resume: boolean): boolean {
     this.resuming = resume;
     this.sawOutput = false;
-    this.wire(this.deps.launch(this, resume));
+    let proc: Proc;
+    try {
+      proc = this.deps.launch(this, resume);
+    } catch (e) {
+      this.proc = null;
+      this.turn = false;
+      this.rec.host = null;
+      this.deps.fail(this, 'spawn_failed', `launch failed: ${(e as Error)?.message ?? e}`);
+      return false;
+    }
+    this.wire(proc);
+    return true;
   }
 
   private wire(proc: Proc) {
@@ -292,7 +319,7 @@ export class Session {
       if (this.proc === proc) this.stderr = tail(this.stderr + d, 4000);
     });
     proc.on('info', () => this.proc === proc && this.deps.save());
-    proc.on('close', (code: number) => this.closed(proc, `exit code ${code}`));
+    proc.on('close', (code: number) => this.closed(proc, `exit code ${code}${proc.reason ? ` (${proc.reason})` : ''}`));
   }
 
   private closed(proc: Proc, why: string) {
@@ -304,7 +331,13 @@ export class Session {
       const msgs = this.pending;
       this.proc = null;
       this.pending = [];
-      this.launch(dllInit ? this.resuming : !this.resuming);
+      const flag = dllInit ? this.resuming : !this.resuming;
+      this.log('retrying start with the other session flag', { flag: flag ? '--resume' : '--session-id' });
+      if (!this.launch(flag)) {
+        this.touch();
+        this.deps.settled();
+        return;
+      }
       for (const t of msgs) {
         this.pending.push(t);
         this.write(userMessage(t));
@@ -359,6 +392,7 @@ export class Session {
       this.touch();
     } else {
       // The API has no approval channel: other tool requests are allowed; the deployment limits tools with the configured launch flags.
+      this.log('auto-allowed tool permission request', { requestId: id, tool_name: req.tool_name }); // never the input
       this.write(allowResponse(id, req.input));
     }
   }
@@ -418,6 +452,7 @@ export class Session {
     if (!this.proc || this.turn || this.bg || this.question) return;
     this.idleTimer = setTimeout(() => {
       if (this.state === 'running') return;
+      this.log('idle teardown');
       this.teardown(false);
       this.touch();
       this.deps.settled();

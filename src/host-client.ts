@@ -28,6 +28,8 @@ export interface Proc extends EventEmitter {
   host: HostRecord;
   /** Resolves once the host's identity (start time, owner) is recorded in `host`. */
   ready?: Promise<void>;
+  /** Why the connection or host failed (socket/spawn errors), for the close reason in the log. */
+  reason?: string;
   write(s: string): void;
   kill(): void;
   detach(): void;
@@ -35,6 +37,8 @@ export interface Proc extends EventEmitter {
 
 const HOST_SCRIPT = fileURLToPath(new URL('./host.ts', import.meta.url));
 export const hostsDir = (state: string) => path.join(state, 'hosts');
+export const hostLogPath = (state: string, sessionId: string) => path.join(hostsDir(state), `${sessionId}.log`);
+export type HostLog = (msg: string, fields: Record<string, unknown>) => void;
 export const secretPath = (state: string, sessionId: string) => path.join(hostsDir(state), `${sessionId}.secret`);
 
 // Unique per host start: a restarted session must never reach the old host that is still dying.
@@ -52,9 +56,12 @@ class HostProc extends EventEmitter implements Proc {
   private closed = false;
   private hello = false;
   ready?: Promise<void>;
-  constructor(host: HostRecord, secret: string, retryMs: number) {
+  reason?: string;
+  private log?: HostLog;
+  constructor(host: HostRecord, secret: string, retryMs: number, log?: HostLog) {
     super();
     this.host = host;
+    this.log = log;
     const t0 = Date.now();
     const attempt = () => {
       if (this.closed) return;
@@ -74,7 +81,7 @@ class HostProc extends EventEmitter implements Proc {
         while ((i = buf.indexOf('\n')) >= 0) {
           const l = buf.slice(0, i);
           buf = buf.slice(i + 1);
-          let f: { h?: Hello; o?: string; e?: string; x?: number };
+          let f: { h?: Hello; o?: string; e?: string; w?: string; x?: number };
           try {
             f = JSON.parse(l);
           } catch {
@@ -85,10 +92,14 @@ class HostProc extends EventEmitter implements Proc {
             this.emit('hello', f.h);
           } else if (f.o != null) this.emit('out', f.o);
           else if (f.e != null) this.emit('err', f.e);
-          else if (f.x != null) this.finish(f.x);
+          else if (f.w != null) {
+            // Host problems (kill failures, claude spawn errors) are logged here even if the Session no longer owns us.
+            this.log?.(`host reported: ${f.w}`, { hostPid: host.pid });
+            this.emit('err', f.w + '\n');
+          } else if (f.x != null) this.finish(f.x);
         }
       });
-      s.on('error', () => {});
+      s.on('error', (e) => this.note(`socket: ${e.message}`));
       s.on('close', () => {
         if (this.closed) return;
         if (this.hello || Date.now() - t0 > retryMs) return this.finish(-1);
@@ -102,7 +113,11 @@ class HostProc extends EventEmitter implements Proc {
     if (this.sock?.writable) this.sock.write(s);
     else this.queue.push(s);
   }
-  private finish(code: number) {
+  /** Remember a socket or spawn error (the last few) for the close reason. */
+  note(msg: string) {
+    this.reason = [...(this.reason ? this.reason.split('; ') : []), msg].slice(-3).join('; ');
+  }
+  finish(code: number) {
     if (this.closed) return;
     this.closed = true;
     this.sock?.destroy();
@@ -130,6 +145,7 @@ export interface StartOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   capBytes?: number;
+  log?: HostLog;
 }
 
 /** Start a detached host that runs claude, and connect to it. */
@@ -153,16 +169,26 @@ export function startHost(o: StartOptions): Proc {
     }),
     { mode: 0o600 },
   );
-  const child = spawn(process.execPath, [HOST_SCRIPT, cfg], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-    env: o.env,
-  });
+  // The host's stdout/stderr (its fatal-exit lines, crashes) go to an owner-only per-session file.
+  const logFd = fs.openSync(hostLogPath(o.stateDir, o.sessionId), 'a', 0o600);
+  let child;
+  try {
+    child = spawn(process.execPath, [HOST_SCRIPT, cfg], {
+      detached: true,
+      stdio: ['ignore', logFd, logFd],
+      windowsHide: true,
+      env: o.env,
+    });
+  } finally {
+    fs.closeSync(logFd);
+  }
   child.unref();
   const host: HostRecord = { sessionId: o.sessionId, pid: child.pid ?? 0, startTime: null, owner: null, pipe };
-  const proc = new HostProc(host, secret, 10000);
-  child.on('error', () => proc.emit('close', -1));
+  const proc = new HostProc(host, secret, 10000, o.log);
+  child.on('error', (e) => {
+    proc.note(`host spawn: ${e.message}`);
+    proc.finish(-1);
+  });
   proc.ready = processInfo(host.pid).then((i) => {
     if (i) Object.assign(host, i);
     proc.emit('info');
@@ -171,7 +197,12 @@ export function startHost(o: StartOptions): Proc {
 }
 
 /** Reattach to a host that survived a runner restart. Returns null when the host is not the process we started or is not ours. */
-export async function reattachHost(stateDir: string, host: HostRecord, me: string): Promise<Proc | null> {
+export async function reattachHost(
+  stateDir: string,
+  host: HostRecord,
+  me: string,
+  log?: HostLog,
+): Promise<Proc | null> {
   const info = await processInfo(host.pid);
   if (!info || !host.startTime || info.startTime !== host.startTime || info.owner !== me.toLowerCase()) return null;
   let secret: string;
@@ -180,7 +211,7 @@ export async function reattachHost(stateDir: string, host: HostRecord, me: strin
   } catch {
     return null;
   }
-  return new HostProc(host, secret, 3000);
+  return new HostProc(host, secret, 3000, log);
 }
 
 export function removeHostFiles(stateDir: string, sessionId: string): void {

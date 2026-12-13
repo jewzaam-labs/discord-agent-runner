@@ -62,3 +62,9 @@ The hub reads `token` from the config folder, on the same machine. To rotate it:
 | `session.error` `crashed` right after a runner start         | The recorded host was not running, or was not the process the runner started (pid reuse, other owner). The session resumes by id on its next message.                                                                                       |
 | A session never leaves `pending`                             | All `cap` slots hold running turns. Raise `cap`, or stop a session.                                                                                                                                                                         |
 | Leftover `host.ts` or `claude` processes                     | After a crash a host may outlive its session map entry. Stop the process tree; hosts also exit one hour after their Claude process ends if nobody collects it.                                                                              |
+
+## Known deviation: Windows pipe access
+
+Node cannot set an ACL on a named pipe, so on Windows the host pipe (`\.\pipe\dar-...`) uses the default security descriptor and other local accounts may connect to it. The 256-bit per-host random value in the first frame is the access control; the host closes unauthenticated connections after 5 s or 1 KB. At most 4 unauthenticated connections are held: a fifth drops the oldest, so a local stranger cannot lock the runner out, only delay it. No native helper is used. Linux uses a socket in an owner-only folder (mode `600`).
+
+Host stdout/stderr (including one line before each fatal host exit) go to `hosts/<sessionId>.log` in the state folder, owner-only; `session.error` log entries carry its path as `hostLog`.
