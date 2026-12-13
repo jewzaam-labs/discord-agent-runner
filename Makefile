@@ -30,7 +30,7 @@ test-unit: install  ## Run unit tests
 	$(NPM) test --silent
 
 test-coverage: install  ## Run unit tests with an 80% line coverage threshold
-	node --test --experimental-test-coverage --test-coverage-lines=80 --test-coverage-exclude="test/**" "test/**/*.test.ts"
+	node --test --test-timeout=120000 --experimental-test-coverage --test-coverage-lines=80 --test-coverage-exclude="test/**" "test/**/*.test.ts"
 
 clean:  ## Remove installed dependencies and coverage output
 	rm -rf node_modules coverage

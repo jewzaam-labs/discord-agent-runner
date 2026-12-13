@@ -41,8 +41,24 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
       'cache-control': 'no-store',
       ...(close ? { connection: 'close' } : {}),
     });
-    // the unread request body is abandoned: close the socket only after the response is flushed
-    res.end(data, close ? () => res.socket?.destroySoon() : undefined);
+    // The unread request body is abandoned (readBody drains it). Close only once the response is flushed AND the client has
+    // finished sending: closing earlier makes the kernel reset the connection and the client never reads the response.
+    // A client that keeps sending gets 10 s.
+    res.end(
+      data,
+      close
+        ? () => {
+            const sock = res.socket;
+            if (!sock || res.req.complete) return void sock?.destroySoon();
+            const t = setTimeout(() => sock.destroy(), 10_000);
+            t.unref();
+            res.req.once('end', () => {
+              clearTimeout(t);
+              sock.destroySoon();
+            });
+          }
+        : undefined,
+    );
   };
 
   const readBody = (req: http.IncomingMessage): Promise<unknown> =>
