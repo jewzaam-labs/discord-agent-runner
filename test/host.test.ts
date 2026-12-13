@@ -517,3 +517,69 @@ test('a failed identity lookup keeps the secret and does not kill the host', asy
     await s.gone;
   }
 });
+
+test('the host reports bytes dropped from the replay buffer by the cap, before the replay marker', async () => {
+  const dir = fs.mkdtempSync(path.join(h.tmp, 'cap-'));
+  const pipe = isWin ? `\\\\.\\pipe\\dar-cap-${nonce()}` : path.join(dir, 'h.sock');
+  const secretFile = path.join(dir, 'secret');
+  fs.writeFileSync(secretFile, 'cap-secret');
+  const cfg = path.join(dir, 'cfg.json');
+  fs.writeFileSync(
+    cfg,
+    JSON.stringify({
+      file: process.execPath,
+      args: [FAKE, '--session-id', randomUUID()],
+      cwd: dir,
+      pipe,
+      secretFile,
+      capBytes: 200,
+    }),
+  );
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../src/host.ts', import.meta.url)), cfg], {
+    stdio: 'ignore',
+    env: { ...process.env, FAKE_STATE_DIR: path.join(dir, 'fake') },
+  });
+  const connect = async (send: string | null, until: (a: string) => boolean) => {
+    let c!: net.Socket;
+    await waitUntil(
+      () =>
+        new Promise<boolean>((r) => {
+          c = net.connect(pipe, () => r(true));
+          c.on('error', () => r(false));
+        }),
+      10000,
+    );
+    c.setEncoding('utf8');
+    c.on('error', () => {});
+    let all = '';
+    let sent = false;
+    c.on('data', (d: string) => {
+      all += d;
+      const first = all.split('\n')[0]!;
+      if (!sent && first.startsWith('{"n"') && all.endsWith('\n')) {
+        sent = true;
+        const rn = nonce();
+        c.write(
+          JSON.stringify({
+            a: proof('cap-secret', 'runner', (JSON.parse(first) as { n: string }).n, rn, pipe),
+            n: rn,
+          }) + '\n',
+        );
+        if (send) for (let k = 0; k < 3; k++) c.write(JSON.stringify({ i: send }) + '\n'); // several turns = several frames
+      }
+    });
+    await waitUntil(() => until(all), 10000);
+    c.destroy();
+    return all;
+  };
+  try {
+    await connect(userMessage('BIG 100'), (a) => (a.match(/€/g) ?? []).length >= 300);
+    await sleep(300); // let the host finish emitting the turn into the (capped) buffer
+    const all = await connect(null, (a) => a.includes('"r":1'));
+    const w = all.indexOf('"w":"replay buffer dropped ');
+    assert.ok(w >= 0, 'host-problem frame sent');
+    assert.ok(w < all.indexOf('"r":1'), 'before the replay marker');
+  } finally {
+    child.kill();
+  }
+});

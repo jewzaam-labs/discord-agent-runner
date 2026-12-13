@@ -411,6 +411,17 @@ test('attach: a busy host means a turn is running; a replayed result finishes it
   assert.equal(t.s.live, false);
 });
 
+test('restart redelivers unanswered messages without a second message.accepted', () => {
+  const t = setup({ started: true });
+  t.s.deliver('one');
+  t.s.restart();
+  assert.equal(t.types().filter((x) => x === 'message.accepted').length, 1);
+  assert.deepEqual(
+    t.proc().writes.map((w) => w.message.content),
+    ['one'],
+  );
+});
+
 test('evict drops an idle process quietly', () => {
   const t = setup();
   t.s.deliver('x');
