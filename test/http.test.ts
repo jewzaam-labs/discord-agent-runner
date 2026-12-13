@@ -286,7 +286,7 @@ describe('turns', () => {
       .split('\n')
       .map((l) => JSON.parse(l));
     const entry = logged.find((l) => String(l.logId) === err.logRef);
-    assert.match(entry.detail, /boom/);
+    assert.match(fs.readFileSync(entry.hostLog, 'utf8'), /boom/);
     assert.equal(entry.key, 't11');
     assert.equal(entry.seq, err.seq);
     const ids = logged.map((l) => l.logId);
@@ -297,10 +297,10 @@ describe('turns', () => {
     sse.close();
   });
 
-  test('runner.log caps claude stderr at 500 characters; the full tail goes to the host log only', async () => {
+  test('runner.log gets a stderr summary (first line, 120 chars, byte count); the full tail goes to the host log only', async () => {
     const sse = h.sse();
     await newSession(h, 't11b');
-    process.env.FAKE_BOOM = 'e'.repeat(2000);
+    process.env.FAKE_BOOM = 'e'.repeat(2000) + '\nSECONDLINE';
     await say('t11b', 'hi');
     const err = await sse.waitFor((e) => e.key === 't11b' && e.type === 'session.error');
     delete process.env.FAKE_BOOM;
@@ -311,8 +311,11 @@ describe('turns', () => {
       .split('\n')
       .map((l) => JSON.parse(l))
       .find((l) => String(l.logId) === err.logRef);
-    assert.equal(entry.detail.length, 500);
-    assert.match(fs.readFileSync(entry.hostLog, 'utf8'), /e{2000}/);
+    assert.equal(entry.stderrFirst.length, 120);
+    assert.ok(entry.stderrBytes >= 2000);
+    assert.equal(entry.detail, undefined);
+    assert.match(fs.readFileSync(entry.hostLog, 'utf8'), /e{2000}\nSECONDLINE/);
+    assert.ok(!fs.readFileSync(path.join(h.stateDir, 'runner.log'), 'utf8').includes('SECONDLINE'));
   });
 
   test('DELETE forgets the mapping (idempotent)', async () => {

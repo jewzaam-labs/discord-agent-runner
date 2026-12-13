@@ -6,7 +6,7 @@ import { buildArgs, FILE_HINT } from './claude.ts';
 import { MODEL_RE, type Config } from './config.ts';
 import { hostLogPath, reattachHost, removeHostFiles, startHost, type HostLog, type Proc } from './host-client.ts';
 import { isSessionId, isSessionKey, newSessionId } from './ids.ts';
-import type { Logger } from './log.ts';
+import { stderrSummary, type Logger } from './log.ts';
 import { PathPolicy, RunnerError } from './paths.ts';
 import { Session, type ErrorCode, type SessionDeps, type SessionRecord, type SessionView } from './session.ts';
 import type { EventStore } from './store.ts';
@@ -167,18 +167,16 @@ export class Manager {
   private fail(s: Session, code: ErrorCode, detail: string): void {
     const id = this.o.logger.reserve();
     const hostLog = hostLogPath(this.o.stateDir, s.rec.sessionId);
-    // runner.log gets the same 500 characters as the live line; the full stderr tail goes only to the owner-only host log.
-    if (detail.length > 500) {
-      try {
-        fs.appendFileSync(
-          hostLog,
-          `${new Date().toISOString()} ${code}: ${detail}
+    // runner.log gets a one-line summary only; the full detail goes to the owner-only host log.
+    try {
+      fs.appendFileSync(
+        hostLog,
+        `${new Date().toISOString()} ${code}: ${detail}
 `,
-          { mode: 0o600 },
-        );
-      } catch {
-        /* the capped detail in runner.log still stands */
-      }
+        { mode: 0o600 },
+      );
+    } catch {
+      /* the summary in runner.log still stands */
     }
     const e = this.o.store.append(s.key, 'session.error', { code, logRef: String(id) });
     this.o.logger.write(
@@ -188,7 +186,7 @@ export class Manager {
         key: s.key,
         sessionId: s.rec.sessionId,
         seq: e.seq,
-        detail: detail.slice(0, 500),
+        ...stderrSummary(detail),
         hostLog,
       },
       id,

@@ -1,4 +1,5 @@
 // One Claude Code session: the running/pending/stopped state machine over a Proc (a session host connection).
+import { stderrSummary } from './log.ts';
 import { randomUUID } from 'node:crypto';
 import {
   DLL_INIT,
@@ -342,7 +343,7 @@ export class Session {
     proc.on('err', (d: string) => {
       if (this.proc !== proc) return;
       this.stderr = tail(this.stderr + d, 4000);
-      this.log('claude stderr', { text: d.trim().slice(0, 500) }, 'warn');
+      this.log('claude stderr', stderrSummary(d), 'warn');
     });
     proc.on('info', () => this.proc === proc && this.deps.save());
     proc.on('close', (code: number) => this.closed(proc, `exit code ${code}${proc.reason ? ` (${proc.reason})` : ''}`));
