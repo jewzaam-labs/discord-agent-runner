@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
-import { Logger } from '../src/log.ts';
+import { Logger, MAX_BYTES } from '../src/log.ts';
 import { EventStore, MIN_EVENTS } from '../src/store.ts';
 
 let tmp: string;
@@ -131,4 +131,31 @@ test('a failing append or prune is logged and the in-memory buffer stays authori
   const log = fs.readFileSync(path.join(d, 'runner.log'), 'utf8');
   assert.match(log, /event not persisted/);
   assert.match(log, /event file prune failed/);
+});
+
+test('the log rotates at the size limit, keeps 5 files, and logIds stay monotonic across rotation and restart', () => {
+  const d = dir();
+  const f = path.join(d, 'runner.log');
+  const l = new Logger(d, true);
+  fs.writeFileSync(f, ' '.repeat(MAX_BYTES - 1) + '\n');
+  assert.equal(l.write('info', 'a'), 1);
+  assert.ok(fs.existsSync(f + '.1'));
+  assert.ok(fs.statSync(f).size < 1000);
+  for (let i = 0; i < 7; i++) {
+    fs.appendFileSync(f, ' '.repeat(MAX_BYTES));
+    l.write('info', 'b');
+  }
+  assert.deepEqual(fs.readdirSync(d).sort(), [
+    'runner.log',
+    'runner.log.1',
+    'runner.log.2',
+    'runner.log.3',
+    'runner.log.4',
+    'runner.log.5',
+  ]);
+  const last = l.last;
+  assert.equal(new Logger(d, true).last, last);
+  // restart right after a rotation: runner.log is gone, the id comes from runner.log.1
+  fs.renameSync(f, f + '.1');
+  assert.equal(new Logger(d, true).last, last);
 });

@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { assertOwnerOnly, ensureOwnerDir, isWin, restrictToOwner } from './platform.ts';
 
+/** Model name: first char alphanumeric, so it can never read as a CLI flag. */
+export const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._[\]-]{0,63}$/;
+
 export interface Config {
   port: number;
   bindAddress: string;
@@ -64,7 +67,7 @@ export function parseConfig(raw: unknown): Config {
   if (typeof c.claudeCommand !== 'string' || !c.claudeCommand) bad('claudeCommand', 'a non-empty string');
   if (!isStrings(c.claudeArgsPrefix)) bad('claudeArgsPrefix', 'an array of strings');
   if (!isStrings(c.claudeFlags)) bad('claudeFlags', 'an array of strings');
-  if (typeof c.model !== 'string' || !/^[A-Za-z0-9._\[\]-]{1,64}$/.test(c.model)) bad('model', 'a model name');
+  if (typeof c.model !== 'string' || !MODEL_RE.test(c.model)) bad('model', 'a model name');
   for (const k of ['tlsCert', 'tlsKey', 'sessionAccount'] as const) {
     if (c[k] !== undefined && (typeof c[k] !== 'string' || !c[k])) bad(k, 'a non-empty string');
   }

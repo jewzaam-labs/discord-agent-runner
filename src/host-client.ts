@@ -88,6 +88,7 @@ export class HostProc extends EventEmitter implements Proc {
           } catch {
             continue;
           }
+          if (typeof f !== 'object' || f === null) continue;
           if (stage === 'nonce') {
             if (typeof f.n !== 'string') return void s.destroy();
             theirs = f.n;

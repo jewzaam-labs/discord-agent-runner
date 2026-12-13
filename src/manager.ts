@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildArgs, FILE_HINT } from './claude.ts';
-import type { Config } from './config.ts';
+import { MODEL_RE, type Config } from './config.ts';
 import { hostLogPath, reattachHost, removeHostFiles, startHost, type HostLog, type Proc } from './host-client.ts';
 import { isSessionId, isSessionKey, newSessionId } from './ids.ts';
 import type { Logger } from './log.ts';
@@ -25,7 +25,6 @@ export interface ManagerOptions {
   launch?: (s: Session, resume: boolean) => Proc;
 }
 
-const MODEL = /^[A-Za-z0-9][A-Za-z0-9._[\]-]{0,63}$/;
 const MAX_PROMPT = 512 * 1024;
 const MAX_TEXT = 1024 * 1024;
 
@@ -261,7 +260,7 @@ export class Manager {
     const b = body as Record<string, unknown>;
     const existing = this.sessions.get(key);
     const model = b.model ?? existing?.rec.model ?? this.o.config.model;
-    if (typeof model !== 'string' || !MODEL.test(model)) throw new RunnerError(400, 'invalid model');
+    if (typeof model !== 'string' || !MODEL_RE.test(model)) throw new RunnerError(400, 'invalid model');
     if (
       b.appendSystemPrompt !== undefined &&
       (typeof b.appendSystemPrompt !== 'string' || b.appendSystemPrompt.length > MAX_PROMPT)

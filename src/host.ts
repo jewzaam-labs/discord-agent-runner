@@ -144,6 +144,7 @@ function main(): void {
         } catch {
           continue;
         }
+        if (typeof f !== 'object' || f === null) continue;
         if (!authed) {
           if (typeof f.n !== 'string' || !sameProof(f.a, proof(secret, 'runner', hostNonce, f.n, cfg.pipe)))
             return void c.destroy();
