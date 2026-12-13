@@ -47,6 +47,23 @@ describe('auth and health', () => {
     assert.equal((await h.api('GET', '/v1/events', undefined, null)).status, 401);
     assert.equal((await h.api('GET', '/v1/nothing')).status, 404);
   });
+
+  test('401s are logged once per minute per address, without the token or query', async () => {
+    const logged = () =>
+      fs
+        .readFileSync(path.join(h.stateDir, 'runner.log'), 'utf8')
+        .split('\n')
+        .filter((l) => l.includes('unauthorized request'));
+    for (let i = 0; i < 3; i++) await h.api('GET', '/v1/sessions?x=1', undefined, 'secret-wrong-token');
+    // Every 401 in this file comes from one address within a minute, the earlier auth test's included.
+    assert.equal(logged().length, 1);
+    const last = JSON.parse(logged().at(-1)!);
+    assert.equal(last.level, 'warn');
+    assert.equal(last.method, 'GET');
+    assert.match(last.path, /^\/v1\/[a-z]+$/); // no query string
+    assert.ok(last.remote);
+    assert.ok(!fs.readFileSync(path.join(h.stateDir, 'runner.log'), 'utf8').includes('secret-wrong-token'));
+  });
 });
 
 describe('session mapping', () => {

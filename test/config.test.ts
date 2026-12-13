@@ -31,6 +31,8 @@ test('invalid values are refused with the key name', () => {
   assert.throws(() => parseConfig({ model: '.x' }), /"model"/);
   assert.equal(parseConfig({ model: 'claude-opus-4.5[1m]' }).model, 'claude-opus-4.5[1m]');
   assert.throws(() => parseConfig({ idleMinutes: 0 }), /"idleMinutes"/);
+  assert.throws(() => parseConfig({ idleMinutes: 35792 }), /"idleMinutes"/);
+  assert.equal(parseConfig({ idleMinutes: 35791 }).idleMinutes, 35791);
 });
 
 test('a non-loopback bind needs TLS', () => {
