@@ -21,6 +21,8 @@ export interface Config {
   sessionAccount?: string;
 }
 
+const OPTIONAL_KEYS = ['tlsCert', 'tlsKey', 'sessionAccount'];
+
 export const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
 
 export function defaultConfig(): Config {
@@ -44,6 +46,9 @@ const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x)
 export function parseConfig(raw: unknown): Config {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
     throw new Error('config.json must be a JSON object');
+  const known = new Set([...Object.keys(defaultConfig()), ...OPTIONAL_KEYS]);
+  const unknown = Object.keys(raw).filter((k) => !known.has(k));
+  if (unknown.length) throw new Error(`config.json: unknown key(s): ${unknown.join(', ')}`);
   const c: Config = { ...defaultConfig(), ...(raw as Record<string, unknown>) };
   const bad = (k: string, what: string) => {
     throw new Error(`config.json: "${k}" must be ${what}`);
@@ -52,7 +57,8 @@ export function parseConfig(raw: unknown): Config {
   if (typeof c.bindAddress !== 'string' || !c.bindAddress) bad('bindAddress', 'a non-empty string');
   if (!isStrings(c.allowedRoots) || !c.allowedRoots.every((r) => path.isAbsolute(r)))
     bad('allowedRoots', 'an array of absolute paths');
-  if (!isStrings(c.quarantine)) bad('quarantine', 'an array of paths');
+  if (!isStrings(c.quarantine) || !c.quarantine.every((r) => path.isAbsolute(r)))
+    bad('quarantine', 'an array of absolute paths');
   if (!Number.isInteger(c.cap) || c.cap < 1) bad('cap', 'an integer >= 1');
   if (typeof c.idleMinutes !== 'number' || !(c.idleMinutes > 0)) bad('idleMinutes', 'a positive number');
   if (typeof c.claudeCommand !== 'string' || !c.claudeCommand) bad('claudeCommand', 'a non-empty string');

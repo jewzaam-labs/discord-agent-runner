@@ -38,7 +38,13 @@ export class Logger {
 
   write(level: 'info' | 'warn' | 'error', msg: string, fields: LogFields = {}, logId = this.reserve()): number {
     const entry = { logId, t: new Date().toISOString(), level, msg, ...fields };
-    fs.appendFileSync(this.file, JSON.stringify(entry) + '\n', { mode: 0o600 });
+    try {
+      fs.appendFileSync(this.file, JSON.stringify(entry) + '\n', { mode: 0o600 });
+    } catch (e) {
+      // a logging failure must never take the runner down: degrade to stderr
+      process.stderr.write(`${entry.t} error log write failed (${(e as Error).message}): ${level} ${msg}\n`);
+      return logId;
+    }
     if (!this.quiet) process.stderr.write(`${entry.t} ${level} ${msg}\n`);
     return logId;
   }

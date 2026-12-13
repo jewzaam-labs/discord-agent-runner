@@ -103,11 +103,21 @@ export async function processInfo(pid: number): Promise<ProcInfo | null> {
   return r.code === 0 && startTime && owner ? { startTime, owner: owner.toLowerCase() } : null;
 }
 
-export function killTree(pid: number): void {
+/** Kill a process tree. `onFail` hears about a kill that did not succeed (the process may still run); a process already gone is not a failure. */
+export function killTree(pid: number, onFail: (msg: string) => void = () => {}): void {
   try {
-    if (isWin) execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { timeout: 10000, windowsHide: true }, () => {});
+    if (isWin)
+      execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { timeout: 10000, windowsHide: true }, (e, _out, err) => {
+        // taskkill exits 128 when the process no longer exists
+        if (e && (e as { code?: unknown }).code !== 128)
+          onFail(
+            String(err || e.message)
+              .trim()
+              .slice(0, 200),
+          );
+      });
     else process.kill(-pid, 'SIGKILL');
-  } catch {
-    /* already gone */
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ESRCH') onFail((e as Error).message);
   }
 }

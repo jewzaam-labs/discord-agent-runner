@@ -1,6 +1,16 @@
 // Entry point: `npm start` or `node src/main.ts`. Stops serving on SIGINT/SIGTERM and leaves session hosts running.
 import { startRunner } from './runner.ts';
 
+// Last line of defence: report, never die silently on a stray rejection from a request or event path.
+const NL = String.fromCharCode(10);
+process.on('unhandledRejection', (e) =>
+  process.stderr.write(`discord-agent-runner: unhandled rejection: ${String((e as Error)?.stack ?? e)}${NL}`),
+);
+process.on('uncaughtException', (e) => {
+  process.stderr.write(`discord-agent-runner: uncaught exception: ${String(e?.stack ?? e)}${NL}`);
+  process.exit(1);
+});
+
 try {
   const runner = await startRunner();
   const scheme = runner.config.tlsCert ? 'https' : 'http';
