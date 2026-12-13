@@ -32,6 +32,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
   const fails: { code: ErrorCode; detail: string }[] = [];
   const logs: { msg: string; [k: string]: unknown }[] = [];
   const ctl = { throwLaunch: false };
+  const saves: number[] = []; // queue length at each save
   let settled = 0;
   const deps: SessionDeps = {
     emit: (_k, type, fields) => void events.push({ type, ...fields }),
@@ -46,7 +47,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
     checkFile: (p) =>
       p.startsWith('/ok') ? { ok: true, path: p } : { ok: false, reason: 'outside the allowed roots' },
     settled: () => void settled++,
-    save: () => {},
+    save: () => void saves.push(rec.queue.length),
     log: (msg, fields) => void logs.push({ msg, ...fields }),
     idleMs,
   };
@@ -69,6 +70,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
   return {
     s,
     ctl,
+    saves,
     events,
     procs,
     launches,
@@ -437,4 +439,24 @@ test('lifecycle decisions are logged with key and sessionId: retry flag, restart
   u.s.evict();
   assert.ok(u.logs.some((l) => l.msg.startsWith('restarting') && l.model === 'sonnet' && l.cwd === '/w'));
   assert.ok(u.logs.some((l) => l.msg === 'evicted to free a slot' && l.key === 'k'));
+});
+
+test('flushQueue takes the message off the queue before saving and announcing, so state never lists a delivered message', () => {
+  const t = setup({ queue: [{ text: 'a' }, { text: 'b' }] });
+  t.s.flushQueue();
+  const queued = t.events
+    .filter((e) => e.type === 'session.updated')
+    .map((e) => (e.session as { queued: number }).queued);
+  assert.ok(!queued.includes(2), 'never announces the delivered message as still queued');
+  assert.equal(t.s.rec.queue.length, 0);
+  assert.ok(!t.saves.includes(2), 'never saves the delivered message as still queued');
+});
+
+test('a failed delivery from flushQueue keeps the message queued and announces the true count', () => {
+  const t = setup({ queue: [{ text: 'a' }, { text: 'b' }] });
+  t.ctl.throwLaunch = true;
+  t.s.flushQueue();
+  const last = t.events.filter((e) => e.type === 'session.updated').at(-1);
+  assert.equal((last?.session as { queued: number }).queued, 2);
+  assert.equal(t.saves.at(-1), 2, 'saved state still holds both');
 });

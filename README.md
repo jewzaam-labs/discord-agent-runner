@@ -62,7 +62,7 @@ curl -N -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8420/v1/events?since
 - **Transport.** Loopback by default; any other bind address requires TLS.
 - **Paths.** `cwd`, attachments and files a session asks to send are resolved with `realpath` (symlinks followed) and must be inside an allowed root and outside quarantine. A requested file outside the roots is not sent: `file.refused` carries a reason, never the path.
 - **Events never carry raw stderr.** Failures are `session.error` with a `code` and a `logRef`; the detail is in `runner.log` in the state folder (JSON lines, monotonic `logId`, `key`, `sessionId`, `seq`).
-- **Session hosts.** The host demands a per-session 32-byte secret (owner-only file) as the first frame of every connection. On Linux the socket lives in a mode `700` folder. On Windows Node cannot set a pipe ACL, so the pipe relies on the secret and an unguessable name; this is a known deviation from the API document.
+- **Session hosts.** The host and runner authenticate each other on every connection with HMAC-SHA256 proofs over fresh nonces from a per-session 32-byte secret (owner-only file); the secret is never sent. On Linux the socket lives in a mode `700` folder. On Windows Node cannot set a pipe ACL, so the pipe relies on the secret and an unguessable name (128 random bits); this is a known deviation from the API document.
 - **Tool permissions.** The API has no approval channel, so tool permission requests other than `AskUserQuestion` are allowed; restrict what sessions may do with `claudeFlags`.
 - **Not done:** a separate OS account for sessions (`sessionAccount`, see above). Sessions run as the runner's account.
 

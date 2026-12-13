@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
-import { secretPath as hostFile } from '../src/host-client.ts';
+import { nonce, proof } from '../src/handshake.ts';
+import { HostProc, secretPath as hostFile } from '../src/host-client.ts';
+import { isWin } from '../src/platform.ts';
 import { killTree } from '../src/platform.ts';
 import { newSession, sleep, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
 
@@ -48,18 +50,77 @@ test('a runner restart leaves claude running; output produced meanwhile is repla
   sse.close();
 });
 
-test('the host refuses a connection that does not present the secret', async () => {
+test('the host pipe name carries 128 random bits and the host refuses a runner that cannot prove the secret', async () => {
   const host = saved().find((s) => s.key === 'r1')!.host!;
+  assert.match(host.pipe, /[0-9a-f]{32}/);
   const closed = await new Promise<string>((resolve) => {
     const c = net.connect(host.pipe);
     let got = '';
     c.setEncoding('utf8');
-    c.on('connect', () => c.write(JSON.stringify({ a: 'not-the-secret' }) + '\n'));
-    c.on('data', (d: string) => (got += d));
+    c.on('data', (d: string) => {
+      got += d;
+      const n = (JSON.parse(d.split('\n')[0]!) as { n: string }).n;
+      c.write(JSON.stringify({ a: proof('not-the-secret', n, 'runner'), n: nonce() }) + '\n');
+    });
     c.on('close', () => resolve(got));
     c.on('error', () => {});
   });
-  assert.equal(closed, '');
+  assert.match(closed, /^\{"n":"[0-9a-f]{32}"\}\n$/, 'only the host nonce: no proof and no hello');
+});
+
+/** A scripted host: expects the runner's proof for `secret` and proves itself with `hostSecret`; records what the runner sends. */
+async function fakeHost(secret: string, hostSecret: string) {
+  const pipe = isWin ? `\\\\.\\pipe\\dar-fake-${nonce()}` : path.join(h.tmp, `fake-${nonce().slice(0, 8)}.sock`);
+  const got: string[] = [];
+  const server = net.createServer((c) => {
+    c.setEncoding('utf8');
+    const n = nonce();
+    c.write(JSON.stringify({ n }) + '\n');
+    let buf = '';
+    c.on('data', (d: string) => {
+      buf += d;
+      for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+        const f = JSON.parse(buf.slice(0, i)) as { a?: string; n?: string };
+        buf = buf.slice(i + 1);
+        got.push(JSON.stringify(f));
+        if (f.n) {
+          assert.equal(f.a, proof(secret, n, 'runner'));
+          c.write(JSON.stringify({ a: proof(hostSecret, f.n, 'host') }) + '\n');
+          c.write(JSON.stringify({ o: 'from-host' }) + '\n');
+        }
+      }
+    });
+    c.on('error', () => {});
+  });
+  await new Promise<void>((r) => server.listen(pipe, r));
+  const host = { sessionId: 's', pid: 1, startTime: null, owner: null, pipe };
+  return { host, got, close: () => server.close() };
+}
+
+test('the runner trusts nothing from a host that cannot prove the secret and sends it no input', async () => {
+  const f = await fakeHost('real-secret', 'other-secret');
+  const p = new HostProc(f.host, 'real-secret', 600);
+  const out: string[] = [];
+  p.on('out', (d: string) => out.push(d));
+  p.write('{"i":"secret-input"}');
+  const code = await new Promise<number>((r) => p.once('close', r));
+  assert.equal(code, -1);
+  assert.deepEqual(out, []);
+  assert.ok(!f.got.some((g) => g.includes('secret-input')));
+  assert.match(p.reason ?? '', /failed authentication/);
+  assert.ok(!f.got.some((g) => g.includes('real-secret')), 'the secret itself never travels');
+  f.close();
+});
+
+test('a host that proves the secret gets the queued input and its output is delivered', async () => {
+  const f = await fakeHost('s3', 's3');
+  const p = new HostProc(f.host, 's3', 600);
+  p.write('queued');
+  const out = await new Promise<string>((r) => p.once('out', r));
+  assert.equal(out, 'from-host');
+  await waitUntil(() => f.got.some((g) => g.includes('queued')));
+  p.detach();
+  f.close();
 });
 
 test('a host that is not the process we started is a crashed session', async () => {
@@ -97,6 +158,7 @@ test('unauthenticated connections cannot lock the host out: the oldest is droppe
   for (let i = 0; i < 6; i++) {
     const c = net.connect(host.pipe);
     c.on('error', () => {});
+    c.resume(); // drain the host nonce so close is delivered
     c.on('close', () => (closedFlags[i] = true));
     idle.push(c);
     await sleep(60);
@@ -104,22 +166,29 @@ test('unauthenticated connections cannot lock the host out: the oldest is droppe
   await waitUntil(() => closedFlags[0] === true);
   assert.equal(closedFlags[5], undefined, 'the newest idle connection is still open');
   const sessionId = (await h.api('GET', '/v1/sessions/r3')).json.sessionId as string;
-  const proof = fs.readFileSync(hostFile(h.stateDir, sessionId), 'utf8').trim();
+  const secret = fs.readFileSync(hostFile(h.stateDir, sessionId), 'utf8').trim();
   const got = await new Promise<string>((resolve) => {
     const c = net.connect(host.pipe);
     let d = '';
+    let sent = false;
     c.setEncoding('utf8');
-    c.on('connect', () => c.write(JSON.stringify({ a: proof }) + '\n'));
     c.on('data', (x: string) => {
       d += x;
-      if (d.includes('\n')) {
+      if (!sent) {
+        if (!d.includes('\n')) return;
+        sent = true;
+        const n = (JSON.parse(d) as { n: string }).n;
+        d = '';
+        return void c.write(JSON.stringify({ a: proof(secret, n, 'runner'), n: nonce() }) + '\n');
+      }
+      if (d.split('\n').length > 2) {
         c.destroy();
         resolve(d);
       }
     });
     c.on('error', () => resolve(d));
   });
-  assert.match(got, /"h":\{/);
+  assert.match(got, /"a":"[0-9a-f]{64}"\}\n\{"h":\{/);
   for (const c of idle) c.destroy();
   killTree(host.pid);
   await sleep(300);

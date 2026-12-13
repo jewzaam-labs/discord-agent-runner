@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { nonce, proof, sameProof } from './handshake.ts';
 import { isWin, processInfo } from './platform.ts';
 
 export interface HostRecord {
@@ -41,15 +42,16 @@ export const hostLogPath = (state: string, sessionId: string) => path.join(hosts
 export type HostLog = (msg: string, fields: Record<string, unknown>) => void;
 export const secretPath = (state: string, sessionId: string) => path.join(hostsDir(state), `${sessionId}.secret`);
 
-// Unique per host start: a restarted session must never reach the old host that is still dying.
+// Unique and unguessable per host start (128 random bits): a restarted session must never reach the old host that is still
+// dying, and a stranger cannot find the name. Linux: 4 + 1 + 32 + 5 chars keeps the socket path far below the 108-byte limit.
 const endpoint = (state: string, sessionId: string) => {
-  const name = `${sessionId}-${Date.now().toString(36)}`;
+  const rnd = nonce();
   return isWin
-    ? `\\\\.\\pipe\\dar-${name}`
-    : path.join(hostsDir(state), `${sessionId.slice(0, 8)}-${Date.now().toString(36)}.sock`);
+    ? `\\\\.\\pipe\\dar-${sessionId}-${rnd}`
+    : path.join(hostsDir(state), `${sessionId.slice(0, 4)}-${rnd}.sock`);
 };
 
-class HostProc extends EventEmitter implements Proc {
+export class HostProc extends EventEmitter implements Proc {
   host: HostRecord;
   private sock: net.Socket | null = null;
   private queue: string[] = [];
@@ -69,25 +71,36 @@ class HostProc extends EventEmitter implements Proc {
       s.setEncoding('utf8'); // streaming decoder
       let buf = '';
       let up = false;
-      s.on('connect', () => {
-        up = true;
-        this.sock = s;
-        s.write(JSON.stringify({ a: secret }) + '\n');
-        for (const q of this.queue.splice(0)) s.write(q);
-      });
+      let mine = '';
+      let stage: 'nonce' | 'proof' | 'ok' = 'nonce'; // nothing but the handshake is trusted until 'ok'
+      s.on('connect', () => (up = true));
       s.on('data', (d: string) => {
         buf += d;
+        if (stage !== 'ok' && buf.length > 1024) return void s.destroy(); // handshake frames are about 100 bytes
         let i: number;
         while ((i = buf.indexOf('\n')) >= 0) {
           const l = buf.slice(0, i);
           buf = buf.slice(i + 1);
-          let f: { h?: Hello; o?: string; e?: string; w?: string; x?: number };
+          let f: { n?: string; a?: string; h?: Hello; o?: string; e?: string; w?: string; x?: number };
           try {
             f = JSON.parse(l);
           } catch {
             continue;
           }
-          if (f.h) {
+          if (stage === 'nonce') {
+            if (typeof f.n !== 'string') return void s.destroy();
+            mine = nonce();
+            s.write(JSON.stringify({ a: proof(secret, f.n, 'runner'), n: mine }) + '\n');
+            stage = 'proof';
+          } else if (stage === 'proof') {
+            if (!sameProof(f.a, proof(secret, mine, 'host'))) {
+              this.note('host failed authentication');
+              return void s.destroy();
+            }
+            stage = 'ok';
+            this.sock = s;
+            for (const q of this.queue.splice(0)) s.write(q);
+          } else if (f.h) {
             this.hello = true;
             this.emit('hello', f.h);
           } else if (f.o != null) this.emit('out', f.o);
@@ -101,6 +114,7 @@ class HostProc extends EventEmitter implements Proc {
       });
       s.on('error', (e) => this.note(`socket: ${e.message}`));
       s.on('close', () => {
+        if (this.sock === s) this.sock = null;
         if (this.closed) return;
         if (this.hello || Date.now() - t0 > retryMs) return this.finish(-1);
         setTimeout(attempt, up ? 200 : 100); // host still starting, or auth not yet accepted
