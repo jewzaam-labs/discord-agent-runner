@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { defaultConfig, parseConfig } from '../src/config.ts';
 import { Logger } from '../src/log.ts';
-import { killTree } from '../src/platform.ts';
+import { isWin, killTree, run } from '../src/platform.ts';
 import { startHarness } from '../testkit/harness.ts';
 
 test('config rejects unknown keys and relative quarantine paths', () => {
@@ -71,5 +71,21 @@ test('a host drops oversized unauthenticated input', async (t) => {
     assert.ok(closed, 'connection should be closed after oversized pre-auth input');
   } finally {
     await h.cleanup();
+  }
+});
+
+test('the runner refuses to start when the https key file is accessible to others', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dar-https-'));
+  try {
+    const f = path.join(tmp, 'k.bin');
+    fs.writeFileSync(f, 'placeholder');
+    if (isWin) await run('icacls', [f, '/grant', 'Everyone:R']);
+    else fs.chmodSync(f, 0o644);
+    await assert.rejects(
+      startHarness({ tlsCert: f, tlsKey: f }, { tmp }),
+      /(accessible to other users|grants access to others)/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

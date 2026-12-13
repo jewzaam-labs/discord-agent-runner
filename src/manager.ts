@@ -167,6 +167,7 @@ export class Manager {
           this.o.logger.write('info', 'reattached host', { key: s.key, sessionId: s.rec.sessionId });
         } else {
           s.rec.host = null;
+          delete s.rec.ask; // the question died with the process
           this.fail(s, 'crashed', 'session host is gone or is not the process that was started');
           s.touch();
         }

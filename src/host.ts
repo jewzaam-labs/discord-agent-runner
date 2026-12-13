@@ -14,7 +14,11 @@ import { isWin, killTree } from './platform.ts';
 const GRACE_MS = 60 * 60 * 1000; // claude gone and nobody collected the exit: leave after this
 const AUTH_MS = 5000;
 const PREAUTH_MAX_BYTES = 1024; // the auth frame is about 60 bytes
-const PREAUTH_MAX_SOCKETS = 4; // when full, the oldest unauthenticated socket is dropped: strangers must not lock the runner out
+const PREAUTH_MAX_SOCKETS = 4;
+// When the table is full, the oldest unauthenticated socket is evicted only if it is older than this; otherwise the new connection is refused.
+// Evicting at once would let a peer displace the runner's own handshake; never evicting would let idle strangers lock the runner out
+// for AUTH_MS. A real runner completes the HMAC handshake in milliseconds, so a socket still unauthenticated after 1 s is not one.
+const PREAUTH_EVICT_MS = 1000;
 
 interface HostConfig {
   file: string;
@@ -105,13 +109,18 @@ function main(): void {
     setTimeout(bye, client ? 2000 : GRACE_MS).unref();
   });
 
-  const unauthed = new Set<net.Socket>(); // insertion order = age
+  const unauthed = new Map<net.Socket, number>(); // socket -> connect time; insertion order = age
   const server = net.createServer((c) => {
     let authed = false;
     let buf = '';
     const hostNonce = nonce();
-    if (unauthed.size >= PREAUTH_MAX_SOCKETS) unauthed.values().next().value?.destroy();
-    unauthed.add(c);
+    if (unauthed.size >= PREAUTH_MAX_SOCKETS) {
+      const [oldest, since] = unauthed.entries().next().value!;
+      if (Date.now() - since < PREAUTH_EVICT_MS) return void c.destroy(); // table full of fresh handshakes: refuse the newcomer
+      unauthed.delete(oldest); // not waiting for its close event, or a burst could overfill the table
+      oldest.destroy();
+    }
+    unauthed.set(c, Date.now());
     const settle = () => unauthed.delete(c);
     c.setEncoding('utf8');
     const deadline = setTimeout(() => !authed && c.destroy(), AUTH_MS);

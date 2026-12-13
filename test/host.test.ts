@@ -152,23 +152,31 @@ test('a host that is not the process we started is a crashed session', async () 
   await sleep(300);
 });
 
-test('unauthenticated connections cannot lock the host out: the oldest is dropped, a real runner still gets in', async () => {
+test('fresh pending handshakes are not evicted by a burst; stale ones are, so a real runner still gets in', async () => {
   await newSession(h, 'r3');
   await h.api('POST', '/v1/sessions/r3/messages', { text: 'hi' });
   await waitUntil(async () => !!saved().find((s) => s.key === 'r3')?.host?.startTime);
   const host = saved().find((s) => s.key === 'r3')!.host!;
   const idle: net.Socket[] = [];
   const closedFlags: boolean[] = [];
-  for (let i = 0; i < 6; i++) {
+  const open = () => {
+    const i = idle.length;
     const c = net.connect(host.pipe);
     c.on('error', () => {});
     c.resume(); // drain the host nonce so close is delivered
     c.on('close', () => (closedFlags[i] = true));
     idle.push(c);
-    await sleep(60);
-  }
-  await waitUntil(() => closedFlags[0] === true);
-  assert.equal(closedFlags[5], undefined, 'the newest idle connection is still open');
+    return sleep(60);
+  };
+  for (let i = 0; i < 4; i++) await open(); // the table is full, all younger than 1 s
+  for (let i = 0; i < 3; i++) await open(); // burst: refused, nobody is evicted
+  await waitUntil(() => closedFlags[4] === true && closedFlags[5] === true && closedFlags[6] === true);
+  assert.ok(![0, 1, 2, 3].some((i) => closedFlags[i]), 'fresh handshakes survive');
+  await sleep(1100); // now all four are stale
+  await open();
+  await open();
+  await waitUntil(() => closedFlags[0] === true && closedFlags[1] === true);
+  assert.equal(closedFlags[8], undefined, 'the newest idle connection is still open');
   const sessionId = (await h.api('GET', '/v1/sessions/r3')).json.sessionId as string;
   const secret = fs.readFileSync(hostFile(h.stateDir, sessionId), 'utf8').trim();
   const got = await new Promise<string>((resolve) => {
@@ -298,4 +306,29 @@ test('the host keeps its replay buffer until the runner acknowledges it: a dropp
   } finally {
     child.kill();
   }
+});
+
+test('an open question survives a runner restart: still shown, answerable, the turn finishes', async () => {
+  await newSession(h, 'r4');
+  await h.api('POST', '/v1/sessions/r4/messages', { text: 'ASK' });
+  const sse = h.sse(0);
+  const asked = await sse.waitFor((e) => e.key === 'r4' && e.type === 'question.asked');
+  sse.close();
+  const q = asked.question as { requestId: string };
+  await h.restart();
+  const s = await h.api('GET', '/v1/sessions/r4');
+  assert.equal(s.json.question?.requestId, q.requestId);
+  assert.equal(s.json.state, 'running');
+  const r = await h.api('POST', '/v1/sessions/r4/answer', {
+    requestId: q.requestId,
+    answers: { 'Which color?': 'Blue' },
+  });
+  assert.equal(r.status, 202);
+  const sse2 = h.sse(0);
+  const text = await sse2.waitFor((e) => e.key === 'r4' && e.type === 'assistant.text' && e.final === true);
+  assert.match(String(text.text), /Blue/);
+  sse2.close();
+  assert.equal((await h.api('GET', '/v1/sessions/r4')).json.question, null);
+  const host = saved().find((x) => x.key === 'r4')?.host;
+  if (host) killTree(host.pid);
 });
