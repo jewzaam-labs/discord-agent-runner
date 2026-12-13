@@ -42,8 +42,9 @@ export const hostLogPath = (state: string, sessionId: string) => path.join(hosts
 export type HostLog = (msg: string, fields: Record<string, unknown>) => void;
 export const secretPath = (state: string, sessionId: string) => path.join(hostsDir(state), `${sessionId}.secret`);
 
-// Unique and unguessable per host start (128 random bits): a restarted session must never reach the old host that is still
-// dying, and a stranger cannot find the name. Linux: 4 + 1 + 32 + 5 chars keeps the socket path far below the 108-byte limit.
+// Unique per host start (128 random bits): a restarted session must never reach the old host that is still dying.
+// The name is not a secret on Windows (local users can enumerate pipes); the HMAC handshake protects the host and the
+// admission rule limits starvation. Linux: 4 + 1 + 32 + 5 chars keeps the socket path far below the 108-byte limit.
 const endpoint = (state: string, sessionId: string) => {
   const rnd = nonce();
   return isWin

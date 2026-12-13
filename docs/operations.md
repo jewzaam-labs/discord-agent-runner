@@ -41,7 +41,7 @@ The hub reads `token` from the config folder, on the same machine. To rotate it:
 
 ## Run
 
-- `npm start` (or `node src/main.ts`) in the repository. Output goes to stderr and `runner.log`.
+- `npm start` (or `node src/main.ts`) in the repository. Output goes to stderr and `runner.log`. The owner-only state folder is created first, so a startup refusal (bad config, token or key) is written to `runner.log` too; if the folder cannot be created, the refusal goes to stderr only.
 - `SIGINT` / `SIGTERM` stops the HTTP server and detaches. **Session hosts keep running**, so a runner restart loses no work; the next start reattaches and replays buffered output.
 - Under a service manager use `npm start` as the command and restart on failure. Do not kill the host processes (`node ... host.ts <cfg>`) unless a session is stuck: use `POST /v1/sessions/{key}/stop` instead.
 - Health: `curl http://127.0.0.1:8420/v1/health` returns `{"ok":true}`; with the token it adds `version`, `live`, `cap`.

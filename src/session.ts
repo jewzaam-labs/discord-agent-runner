@@ -359,6 +359,10 @@ export class Session {
       const flag = dllInit ? this.resuming : !this.resuming;
       this.log('retrying start with the other session flag', { flag: flag ? '--resume' : '--session-id' });
       if (!this.launch(flag)) {
+        // launch() reported spawn_failed; keep the messages for the next start and close the turn
+        this.rec.queue.unshift(...msgs.map((text) => ({ text })));
+        this.deps.emit(this.key, 'turn.finished', { result: 'error' });
+        this.teardown(false);
         this.touch();
         this.deps.settled();
         return;

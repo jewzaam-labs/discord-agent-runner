@@ -44,10 +44,12 @@ const version = (): string => {
 export async function startRunner(opts: RunnerOptions = {}): Promise<Runner> {
   const cdir = opts.configDir ?? configDir();
   const sdir = opts.stateDir ?? stateDir();
+  // First: main.ts logs a startup refusal to runner.log only if the state folder already exists.
+  // If this fails, the refusal reaches stderr only.
+  await ensureOwnerDir(sdir);
   const config = await loadConfig(cdir);
   const token = await loadToken(cdir);
   if (config.tlsKey) await assertOwnerOnly(config.tlsKey); // a readable private key defeats TLS: refuse to start
-  await ensureOwnerDir(sdir);
   const policy = new PathPolicy(config.allowedRoots, config.quarantine);
   const logger = new Logger(sdir, opts.quiet);
   const store = new EventStore(sdir, Date.now, logger);
