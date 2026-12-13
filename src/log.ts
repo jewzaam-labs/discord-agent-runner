@@ -10,6 +10,12 @@ export interface LogFields {
 }
 
 export const MAX_BYTES = 10 * 1024 * 1024;
+/** runner.log gets only this summary of Claude stderr; the full text goes to the owner-only host log. */
+export function stderrSummary(text: string): { stderrFirst: string; stderrBytes: number } {
+  const t = text.trim();
+  return { stderrFirst: t.split('\n')[0]!.trimEnd().slice(0, 120), stderrBytes: Buffer.byteLength(text) };
+}
+
 const KEEP = 5;
 const TAIL_BYTES = 64 * 1024;
 

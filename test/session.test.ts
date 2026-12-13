@@ -560,10 +560,15 @@ test('claude stderr chunks and error results are logged at warn with key and ses
   t.proc().emit(
     'err',
     `  ${'e'.repeat(600)}
+second line
 `,
   );
   const err = t.logs.find((l) => l.msg === 'claude stderr')!;
-  assert.deepEqual([err.level, err.key, err.sessionId, (err.text as string).length], ['warn', 'k', 's', 500]);
+  assert.deepEqual(
+    [err.level, err.key, err.sessionId, err.stderrFirst, err.stderrBytes, 'text' in err],
+    ['warn', 'k', 's', 'e'.repeat(120), 2 + 600 + 1 + 11 + 1, false],
+  );
+  assert.ok(!JSON.stringify(t.logs).includes('second line'));
   t.proc().out({ ...result(), subtype: 'error_max_turns', is_error: true, result: 'SECRET' });
   const r = t.logs.find((l) => l.msg === 'turn ended in error')!;
   assert.deepEqual([r.level, r.key, r.sessionId, r.subtype, r.is_error], ['warn', 'k', 's', 'error_max_turns', true]);
