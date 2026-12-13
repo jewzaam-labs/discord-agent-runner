@@ -44,7 +44,7 @@ export const hostLogPath = (state: string, sessionId: string) => path.join(hosts
 export type HostLog = (msg: string, fields: Record<string, unknown>) => void;
 export const secretPath = (state: string, sessionId: string, gen?: string) =>
   path.join(hostsDir(state), gen ? `${sessionId}.${gen}.secret` : `${sessionId}.secret`);
-/** Seam for tests: the identity lookup killByPid uses. */
+/** Seam for tests: the identity lookup killHostByPid uses. */
 export const probes = {
   lookup: lookupProcess,
   /** Linux signal sender (negative pid = process group) and platform flag; seams so the Linux sequence is testable anywhere. */
@@ -170,59 +170,7 @@ export class HostProc extends EventEmitter implements Proc {
     // Not connected (never handshook, or already closed): the host would never hear a queued request, so kill it by pid.
     this.closed = true;
     this.conn?.destroy();
-    void this.killByPid();
-  }
-  /** Kill the host tree if the pid is still the host we recorded; the secret goes only once it is confirmed gone or the pid is not ours. */
-  private async killByPid() {
-    const secret = this.stateDir ? secretPath(this.stateDir, this.host.sessionId, this.host.gen) : null;
-    if (secret) killing.add(secret); // stays set unless the host is confirmed gone
-    await this.ready?.catch(() => {});
-    const { pid, startTime, owner } = this.host;
-    // 'unknown' (failed lookup, or no recorded identity for a live pid) is never treated as gone.
-    const check = async (): Promise<'same' | 'gone' | 'unknown'> => {
-      let i;
-      try {
-        i = await probes.lookup(pid);
-      } catch (e) {
-        this.log?.('host identity lookup failed', { hostPid: pid, detail: String((e as Error)?.message ?? e) });
-        return 'unknown';
-      }
-      if (!i) return 'gone';
-      if (!startTime) return 'unknown';
-      return i.startTime === startTime && i.owner === owner ? 'same' : 'gone';
-    };
-    let gone = false;
-    const first = await check();
-    if (first === 'gone') gone = true;
-    else if (first === 'unknown')
-      this.log?.('host identity unknown; not killing by pid, secret kept', { hostPid: pid });
-    else {
-      const fail = (m: string) => this.log?.(`kill of host pid ${pid} failed: ${m}`, { hostPid: pid });
-      // Linux: SIGTERM lets the host kill claude's process group; SIGKILL of the host's group follows if it is still there after the grace.
-      const signal = (target: number, sig: NodeJS.Signals) => {
-        try {
-          probes.signal(target, sig);
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'ESRCH') fail((e as Error).message);
-        }
-      };
-      if (probes.win) killTree(pid, fail);
-      else signal(pid, 'SIGTERM');
-      let hard = probes.win;
-      for (let i = 0; i < 50 && !gone; i++) {
-        await new Promise((r) => setTimeout(r, 100));
-        gone = (await check()) === 'gone';
-        if (!gone && !hard && (i + 1) * 100 >= probes.graceMs) {
-          hard = true;
-          signal(-pid, 'SIGKILL');
-        }
-      }
-      if (!gone) this.log?.('host still running after kill; secret kept', { hostPid: pid });
-    }
-    if (gone && secret) {
-      killing.delete(secret);
-      fs.rmSync(secret, { force: true });
-    }
+    void killHostByPid(this.host, this.stateDir, this.log, this.ready);
   }
   /** Drop the connection; claude keeps running under its host. */
   detach() {
@@ -230,6 +178,63 @@ export class HostProc extends EventEmitter implements Proc {
     this.conn?.destroy(); // also a handshake in progress: it must not ack a replay nobody consumed
     this.sock?.destroy();
     this.removeAllListeners();
+  }
+}
+
+/** Kill the host tree if the pid is still the host we recorded; the secret goes only once it is confirmed gone or the pid is not ours. */
+export async function killHostByPid(
+  host: HostRecord,
+  stateDir?: string,
+  log?: HostLog,
+  ready?: Promise<void>,
+): Promise<void> {
+  const secret = stateDir ? secretPath(stateDir, host.sessionId, host.gen) : null;
+  if (secret) killing.add(secret); // stays set unless the host is confirmed gone
+  await ready?.catch(() => {});
+  const { pid, startTime, owner } = host;
+  // 'unknown' (failed lookup, or no recorded identity for a live pid) is never treated as gone.
+  const check = async (): Promise<'same' | 'gone' | 'unknown'> => {
+    let i;
+    try {
+      i = await probes.lookup(pid);
+    } catch (e) {
+      log?.('host identity lookup failed', { hostPid: pid, detail: String((e as Error)?.message ?? e) });
+      return 'unknown';
+    }
+    if (!i) return 'gone';
+    if (!startTime) return 'unknown';
+    return i.startTime === startTime && i.owner === owner ? 'same' : 'gone';
+  };
+  let gone = false;
+  const first = await check();
+  if (first === 'gone') gone = true;
+  else if (first === 'unknown') log?.('host identity unknown; not killing by pid, secret kept', { hostPid: pid });
+  else {
+    const fail = (m: string) => log?.(`kill of host pid ${pid} failed: ${m}`, { hostPid: pid });
+    // Linux: SIGTERM lets the host kill claude's process group; SIGKILL of the host's group follows if it is still there after the grace.
+    const signal = (target: number, sig: NodeJS.Signals) => {
+      try {
+        probes.signal(target, sig);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ESRCH') fail((e as Error).message);
+      }
+    };
+    if (probes.win) killTree(pid, fail);
+    else signal(pid, 'SIGTERM');
+    let hard = probes.win;
+    for (let i = 0; i < 50 && !gone; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      gone = (await check()) === 'gone';
+      if (!gone && !hard && (i + 1) * 100 >= probes.graceMs) {
+        hard = true;
+        signal(-pid, 'SIGKILL');
+      }
+    }
+    if (!gone) log?.('host still running after kill; secret kept', { hostPid: pid });
+  }
+  if (gone && secret) {
+    killing.delete(secret);
+    fs.rmSync(secret, { force: true });
   }
 }
 

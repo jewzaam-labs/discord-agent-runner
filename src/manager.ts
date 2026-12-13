@@ -4,7 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildArgs, FILE_HINT } from './claude.ts';
 import { MODEL_RE, type Config } from './config.ts';
-import { hostLogPath, reattachHost, removeHostFiles, startHost, type HostLog, type Proc } from './host-client.ts';
+import {
+  hostLogPath,
+  killHostByPid,
+  reattachHost,
+  removeHostFiles,
+  startHost,
+  type HostLog,
+  type Proc,
+} from './host-client.ts';
 import { isSessionId, isSessionKey, newSessionId } from './ids.ts';
 import { stderrSummary, type Logger } from './log.ts';
 import { PathPolicy, RunnerError } from './paths.ts';
@@ -54,6 +62,7 @@ export class Manager {
         }
       },
       recheckHost: (s) => void this.recheckHost(s),
+      killHost: (s, host) => void killHostByPid(host, o.stateDir, this.hostLog(s)),
       settled: () => this.settled(),
       save: () => this.save(),
       log: (msg, fields, level = 'info') => void o.logger.write(level, msg, fields),
