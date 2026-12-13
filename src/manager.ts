@@ -166,6 +166,20 @@ export class Manager {
 
   private fail(s: Session, code: ErrorCode, detail: string): void {
     const id = this.o.logger.reserve();
+    const hostLog = hostLogPath(this.o.stateDir, s.rec.sessionId);
+    // runner.log gets the same 500 characters as the live line; the full stderr tail goes only to the owner-only host log.
+    if (detail.length > 500) {
+      try {
+        fs.appendFileSync(
+          hostLog,
+          `${new Date().toISOString()} ${code}: ${detail}
+`,
+          { mode: 0o600 },
+        );
+      } catch {
+        /* the capped detail in runner.log still stands */
+      }
+    }
     const e = this.o.store.append(s.key, 'session.error', { code, logRef: String(id) });
     this.o.logger.write(
       'error',
@@ -174,8 +188,8 @@ export class Manager {
         key: s.key,
         sessionId: s.rec.sessionId,
         seq: e.seq,
-        detail,
-        hostLog: hostLogPath(this.o.stateDir, s.rec.sessionId),
+        detail: detail.slice(0, 500),
+        hostLog,
       },
       id,
     );

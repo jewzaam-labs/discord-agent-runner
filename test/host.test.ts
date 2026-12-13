@@ -9,7 +9,7 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { userMessage } from '../src/claude.ts';
 import { nonce, proof } from '../src/handshake.ts';
-import { HostProc, removeHostFiles, secretPath as hostFile } from '../src/host-client.ts';
+import { HostProc, probes, removeHostFiles, secretPath as hostFile } from '../src/host-client.ts';
 import { isWin, processInfo } from '../src/platform.ts';
 import { killTree } from '../src/platform.ts';
 import { FAKE, newSession, sleep, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
@@ -32,7 +32,7 @@ const spawnCount = () => {
 const saved = () =>
   JSON.parse(fs.readFileSync(path.join(h.stateDir, 'sessions.json'), 'utf8')).sessions as {
     key: string;
-    host: { pid: number; pipe: string; startTime: string } | null;
+    host: { pid: number; pipe: string; startTime: string; gen?: string } | null;
   }[];
 
 test('a runner restart leaves claude running; output produced meanwhile is replayed after reattach', async () => {
@@ -250,7 +250,7 @@ test(
     await waitUntil(() => closedFlags[0] === true && closedFlags[1] === true);
     assert.equal(closedFlags[8], undefined, 'the newest idle connection is still open');
     const sessionId = (await h.api('GET', '/v1/sessions/r3')).json.sessionId as string;
-    const secret = fs.readFileSync(hostFile(h.stateDir, sessionId), 'utf8').trim();
+    const secret = fs.readFileSync(hostFile(h.stateDir, sessionId, host.gen), 'utf8').trim();
     const got = await new Promise<string>((resolve) => {
       const c = net.connect(host.pipe);
       let d = '';
@@ -458,4 +458,62 @@ test('kill by pid never touches a process whose start time differs; the secret i
   assert.ok(await processInfo(s.child.pid!), 'the unrelated process is still running');
   killTree(s.child.pid!);
   await s.gone;
+});
+
+test('a delayed kill of an old host does not delete a newer host secret', async () => {
+  const state = fs.mkdtempSync(path.join(h.tmp, 'ks-'));
+  fs.mkdirSync(path.join(state, 'hosts'));
+  const oldSecret = hostFile(state, 'sk', 'old');
+  const newSecret = hostFile(state, 'sk', 'new');
+  fs.writeFileSync(oldSecret, 'x');
+  fs.writeFileSync(newSecret, 'y');
+  const p = new HostProc(
+    {
+      sessionId: 'sk',
+      pid: 2 ** 22 + 12345,
+      startTime: '1',
+      owner: 'o',
+      pipe: path.join(state, 'none.sock'),
+      gen: 'old',
+    },
+    'x',
+    600,
+    undefined,
+    state,
+  );
+  p.kill(); // the pid does not exist: gone, so only the old generation's secret goes
+  await waitUntil(() => !fs.existsSync(oldSecret));
+  assert.ok(fs.existsSync(newSecret), 'the newer host keeps its secret');
+  removeHostFiles(state, 'sk', 'old');
+  assert.ok(fs.existsSync(newSecret));
+});
+
+test('a failed identity lookup keeps the secret and does not kill the host', async () => {
+  const state = fs.mkdtempSync(path.join(h.tmp, 'ks-'));
+  fs.mkdirSync(path.join(state, 'hosts'));
+  const secret = hostFile(state, 'sk', 'g1');
+  fs.writeFileSync(secret, 'x');
+  const s = await sleeper();
+  const real = probes.lookup;
+  const logs: string[] = [];
+  probes.lookup = () => Promise.reject(new Error('lookup broke'));
+  try {
+    const p = new HostProc(
+      { ...s.host, pipe: path.join(state, 'none.sock'), gen: 'g1' },
+      'x',
+      600,
+      (m) => logs.push(m),
+      state,
+    );
+    p.kill();
+    await waitUntil(() => logs.some((m) => /identity unknown/.test(m)));
+    assert.ok(fs.existsSync(secret), 'secret kept');
+    removeHostFiles(state, 'sk'); // sweep also leaves it while the host is not confirmed gone
+    assert.ok(fs.existsSync(secret));
+    assert.ok(await processInfo(s.child.pid!), 'host not killed');
+  } finally {
+    probes.lookup = real;
+    killTree(s.child.pid!);
+    await s.gone;
+  }
 });

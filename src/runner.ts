@@ -53,7 +53,9 @@ export async function startRunner(opts: RunnerOptions = {}): Promise<Runner> {
   const policy = new PathPolicy(config.allowedRoots, config.quarantine);
   const logger = new Logger(sdir, opts.quiet);
   const store = new EventStore(sdir, Date.now, logger);
-  const me = await processInfo(process.pid);
+  // The own-identity lookup can fail transiently under load (PowerShell start-up); retry before refusing to start.
+  let me = await processInfo(process.pid);
+  for (let i = 0; !me && i < 2; i++) me = await processInfo(process.pid);
   if (!me) throw new Error('cannot determine the identity of the runner process');
   const manager = new Manager({
     config,
