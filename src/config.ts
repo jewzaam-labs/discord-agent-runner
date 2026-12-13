@@ -63,7 +63,9 @@ export function parseConfig(raw: unknown): Config {
   if (!isStrings(c.quarantine) || !c.quarantine.every((r) => path.isAbsolute(r)))
     bad('quarantine', 'an array of absolute paths');
   if (!Number.isInteger(c.cap) || c.cap < 1) bad('cap', 'an integer >= 1');
-  if (typeof c.idleMinutes !== 'number' || !(c.idleMinutes > 0)) bad('idleMinutes', 'a positive number');
+  // The idle timer is a setTimeout, which overflows above 2^31-1 ms.
+  if (typeof c.idleMinutes !== 'number' || !(c.idleMinutes > 0) || c.idleMinutes * 60000 > 2147483647)
+    bad('idleMinutes', 'a positive number of at most 35791 minutes');
   if (typeof c.claudeCommand !== 'string' || !c.claudeCommand) bad('claudeCommand', 'a non-empty string');
   if (!isStrings(c.claudeArgsPrefix)) bad('claudeArgsPrefix', 'an array of strings');
   if (!isStrings(c.claudeFlags)) bad('claudeFlags', 'an array of strings');
