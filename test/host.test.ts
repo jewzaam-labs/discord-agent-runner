@@ -460,7 +460,12 @@ test('an open question survives a runner restart: still shown, answerable, the t
 
 /** A host record for a real sleeping process, with the identity the runner would have recorded. */
 async function sleeper() {
-  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  // detached like a real host (startHost): on Linux it leads its own process group, so killTree's group kill reaches it
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {
+    stdio: 'ignore',
+    windowsHide: true,
+    detached: true,
+  });
   const gone = new Promise<void>((r) => child.once('exit', () => r()));
   await waitUntil(async () => !!(await processInfo(child.pid!)));
   const info = (await processInfo(child.pid!))!;
