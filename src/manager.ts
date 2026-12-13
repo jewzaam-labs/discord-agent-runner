@@ -106,7 +106,7 @@ export class Manager {
     const { config, stateDir } = this.o;
     const dir = path.join(stateDir, 'prompts');
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const promptFile = path.join(dir, `${s.rec.sessionId}.md`);
+    const promptFile = this.promptFile(s.rec.sessionId);
     fs.writeFileSync(promptFile, [s.rec.appendSystemPrompt, FILE_HINT].filter(Boolean).join('\n\n'), { mode: 0o600 });
     const args = buildArgs({
       prefix: config.claudeArgsPrefix,
@@ -117,7 +117,7 @@ export class Manager {
       promptFile,
     });
     this.o.logger.write('info', 'starting claude', { key: s.key, sessionId: s.rec.sessionId, resume });
-    return startHost({
+    const proc = startHost({
       stateDir,
       sessionId: s.rec.sessionId,
       file: config.claudeCommand,
@@ -126,6 +126,16 @@ export class Manager {
       env: { ...process.env },
       log: this.hostLog(s),
     });
+    // Claude has read the prompt file once it speaks (or died): remove it. Every launch, --resume included, rewrites it above.
+    const rm = () => fs.rmSync(promptFile, { force: true });
+    proc.once('out', rm);
+    proc.once('err', rm);
+    proc.once('close', rm);
+    return proc;
+  }
+
+  private promptFile(sessionId: string): string {
+    return path.join(this.o.stateDir, 'prompts', `${sessionId}.md`);
   }
 
   private fail(s: Session, code: ErrorCode, detail: string): void {
@@ -305,8 +315,8 @@ export class Manager {
   message(key: string, body: unknown): number {
     const s = this.get(key);
     const b = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>;
-    if (typeof b.text !== 'string' || !b.text.trim() || b.text.length > MAX_TEXT)
-      throw new RunnerError(400, 'text must be a non-empty string');
+    if (typeof b.text !== 'string' || !b.text.trim()) throw new RunnerError(400, 'text must be a non-empty string');
+    if (b.text.length > MAX_TEXT) throw new RunnerError(400, `text is too long (max ${MAX_TEXT} characters)`);
     let text = b.text;
     if (b.attachments !== undefined) {
       if (!Array.isArray(b.attachments)) throw new RunnerError(400, 'attachments must be an array of paths');
@@ -314,9 +324,8 @@ export class Manager {
       if (files.length) text += `\n\nAttached files (you may read them):\n${files.map((f) => `- ${f}`).join('\n')}`;
     }
     s.rec.lastUserMessageAt = new Date().toISOString();
-    if (s.live) s.deliver(text);
-    else if (!s.rec.queue.length && this.slot()) s.deliver(text);
-    else {
+    // A failed delivery (launch error) is queued like a message that found no slot: nothing is dropped.
+    if (!((s.live || (!s.rec.queue.length && this.slot())) && s.deliver(text))) {
       s.enqueue(text);
       if (!this.waiting.includes(key)) this.waiting.push(key);
     }
@@ -356,6 +365,7 @@ export class Manager {
     this.sessions.delete(key);
     this.waiting = this.waiting.filter((k) => k !== key);
     removeHostFiles(this.o.stateDir, s.rec.sessionId);
+    fs.rmSync(this.promptFile(s.rec.sessionId), { force: true });
     fs.rmSync(hostLogPath(this.o.stateDir, s.rec.sessionId), { force: true });
     this.save();
   }

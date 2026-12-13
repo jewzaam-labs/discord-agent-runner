@@ -183,9 +183,13 @@ export class Session {
   /** Start the process for queued messages once a slot is free. */
   flushQueue(): void {
     // One at a time: a failed launch (reported by launch) leaves the rest queued instead of dropping them.
-    while (this.rec.queue.length) {
-      if (!this.deliver(this.rec.queue[0]!.text)) break;
-      this.rec.queue.shift();
+    // The item leaves the queue BEFORE deliver persists and announces, so saved state never lists a delivered message.
+    for (let m = this.rec.queue.shift(); m; m = this.rec.queue.shift()) {
+      if (!this.deliver(m.text)) {
+        this.rec.queue.unshift(m);
+        this.touch();
+        break;
+      }
     }
   }
 

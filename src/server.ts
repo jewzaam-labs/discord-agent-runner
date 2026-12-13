@@ -13,6 +13,8 @@ export interface ServerOptions {
   store: EventStore;
   token: string;
   version: string;
+  /** Test hook: SSE backlog (bytes) above which a slow client is dropped. */
+  sseBacklogMax?: number;
 }
 
 const MAX_BODY = 4 * 1024 * 1024;
@@ -24,6 +26,7 @@ type Handler = (key: string, body: unknown) => { status: number; body?: unknown 
 export function createRunnerServer(o: ServerOptions): http.Server & { closeStreams(): void } {
   const { manager, store } = o;
   const streams = new Set<http.ServerResponse>();
+  let sseDropped = 0;
 
   const send = (res: http.ServerResponse, status: number, body?: unknown) => {
     if (res.headersSent) return;
@@ -60,7 +63,17 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
     });
 
   const sseWrite = (res: http.ServerResponse, e: RunnerEvent) => {
-    if (res.writableLength > MAX_SSE_BACKLOG) return void res.destroy(); // a client that cannot keep up reconnects with since=
+    if (res.destroyed) return;
+    if (res.writableLength > (o.sseBacklogMax ?? MAX_SSE_BACKLOG)) {
+      // a client that cannot keep up reconnects with since=
+      sseDropped++;
+      manager.o.logger.write('warn', 'SSE client dropped: backlog overflow', {
+        remote: res.socket?.remoteAddress,
+        lastSeq: e.seq,
+        backlog: res.writableLength,
+      });
+      return void res.destroy();
+    }
     res.write(`id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`);
   };
 
@@ -134,7 +147,13 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
     if (url.pathname === '/v1/health' && method === 'GET') {
       const ok = !manager.closing;
       if (!authed) return send(res, ok ? 200 : 503, { ok });
-      return send(res, ok ? 200 : 503, { ok, version: o.version, live: manager.liveCount, cap: o.config.cap });
+      return send(res, ok ? 200 : 503, {
+        ok,
+        version: o.version,
+        live: manager.liveCount,
+        cap: o.config.cap,
+        sseDropped,
+      });
     }
     if (!authed) return send(res, 401, { error: 'missing or wrong bearer token' });
     if (manager.closing) return send(res, 503, { error: 'runner is shutting down' });

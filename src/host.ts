@@ -1,20 +1,20 @@
 // Session host: a detached process that owns ONE Claude Code child so the runner can restart without killing it.
 // Usage: node host.ts <cfg.json>   cfg: { file, args, cwd, pipe, secretFile, capBytes }
 // The runner talks to us over a named pipe (Windows) or Unix socket in an owner-only folder (Linux), newline-delimited JSON:
-//   runner -> host: {a:secret} first frame, mandatory | {i:str} write to claude stdin | {k:1} kill claude and exit
-//   host -> runner: {h:{busy,pid,claudePid,bg}} hello | {o:str} claude stdout | {e:str} claude stderr | {w:str} host problem | {x:code} claude exited
+//   host -> runner: {n:nonce} first frame on every connection
+//   runner -> host: {a:HMAC(secret,nonce||'runner'),n:runnerNonce} mandatory reply | {i:str} write to claude stdin | {k:1} kill claude and exit
+//   host -> runner: {a:HMAC(secret,runnerNonce||'host')} proves the host knows the secret, then {h:{busy,pid,claudePid,bg}} hello | {o:str} claude stdout | {e:str} claude stderr | {w:str} host problem | {x:code} claude exited
 // While no runner is connected, output is buffered (capped, oldest dropped) and replayed on the next connect.
 import { spawn } from 'node:child_process';
-import { createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import { nonce, proof, sameProof } from './handshake.ts';
 import { isWin, killTree } from './platform.ts';
 
 const GRACE_MS = 60 * 60 * 1000; // claude gone and nobody collected the exit: leave after this
 const AUTH_MS = 5000;
 const PREAUTH_MAX_BYTES = 1024; // the auth frame is about 60 bytes
 const PREAUTH_MAX_SOCKETS = 4; // when full, the oldest unauthenticated socket is dropped: strangers must not lock the runner out
-const digest = (s: string) => createHash('sha256').update(s).digest();
 
 interface HostConfig {
   file: string;
@@ -105,12 +105,14 @@ function main(): void {
   const server = net.createServer((c) => {
     let authed = false;
     let buf = '';
+    const hostNonce = nonce();
     if (unauthed.size >= PREAUTH_MAX_SOCKETS) unauthed.values().next().value?.destroy();
     unauthed.add(c);
     const settle = () => unauthed.delete(c);
     c.setEncoding('utf8');
     const deadline = setTimeout(() => !authed && c.destroy(), AUTH_MS);
     c.on('error', () => {});
+    c.write(JSON.stringify({ n: hostNonce }) + '\n');
     c.on('close', () => {
       settle();
       clearTimeout(deadline);
@@ -123,19 +125,20 @@ function main(): void {
       while ((i = buf.indexOf('\n')) >= 0) {
         const l = buf.slice(0, i);
         buf = buf.slice(i + 1);
-        let f: { a?: string; i?: string; k?: number };
+        let f: { a?: string; n?: string; i?: string; k?: number };
         try {
           f = JSON.parse(l);
         } catch {
           continue;
         }
         if (!authed) {
-          if (typeof f.a !== 'string' || !timingSafeEqual(digest(f.a), digest(secret))) return void c.destroy();
+          if (typeof f.n !== 'string' || !sameProof(f.a, proof(secret, hostNonce, 'runner'))) return void c.destroy();
           authed = true;
           settle();
           clearTimeout(deadline);
           if (client) client.destroy(); // newest runner wins
           client = c;
+          c.write(JSON.stringify({ a: proof(secret, f.n, 'host') }) + '\n');
           c.write(JSON.stringify({ h: { busy, pid: process.pid, claudePid: claude.pid ?? 0, bg: lastBg } }) + '\n');
           for (const s of buffered) c.write(s + '\n');
           buffered = [];
