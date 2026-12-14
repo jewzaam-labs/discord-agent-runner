@@ -402,7 +402,7 @@ export class Manager {
     try {
       return this.o.policy.canonical(p, kind);
     } catch (e) {
-      this.o.logger.write('warn', 'path refused', { what, reason: (e as Error).message });
+      this.o.logger.write('warn', 'path refused', { what, reason: (e as RunnerError).detail ?? (e as Error).message });
       throw e;
     }
   }
@@ -446,11 +446,7 @@ export class Manager {
         if (s.rec.sessionId === b.sessionId) throw new RunnerError(409, 'sessionId is already mapped to another key');
       const tcwd = this.transcriptCwd(b.sessionId);
       if (tcwd === null) throw new RunnerError(400, 'no Claude Code transcript with that sessionId');
-      try {
-        this.canon(tcwd, 'dir', 'transcript cwd');
-      } catch {
-        throw new RunnerError(400, "the transcript's working folder is outside the allowed roots");
-      }
+      this.canon(tcwd, 'dir', 'transcript cwd');
       sessionId = b.sessionId;
       started = true;
     }

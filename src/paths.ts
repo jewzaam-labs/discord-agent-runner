@@ -6,11 +6,16 @@ import { isWin } from './platform.ts';
 
 export class RunnerError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  detail: string | undefined; // for the log only, never the response
+  constructor(status: number, message: string, detail?: string) {
     super(message);
     this.status = status;
+    this.detail = detail;
   }
 }
+
+// One answer for every path refusal: distinct messages would tell a caller what exists outside the roots.
+const refused = (detail: string): RunnerError => new RunnerError(400, 'path not allowed', detail);
 
 const norm = (p: string) => (isWin ? p.toLowerCase() : p);
 
@@ -54,18 +59,18 @@ export class PathPolicy {
   /** Canonical absolute path of an existing directory or file inside the roots; throws RunnerError(400) otherwise. */
   canonical(p: unknown, kind: 'dir' | 'file'): string {
     if (typeof p !== 'string' || !p || p.includes('\0') || !path.isAbsolute(p))
-      throw new RunnerError(400, `${kind} path must be absolute`);
+      throw refused(`${kind} path must be absolute`);
     let real: string;
     let st: fs.Stats;
     try {
       real = realpath(p);
       st = fs.statSync(real);
     } catch {
-      throw new RunnerError(400, `${kind} does not exist`);
+      throw refused(`${kind} does not exist`);
     }
     if (kind === 'dir' ? !st.isDirectory() : !st.isFile())
-      throw new RunnerError(400, `path is not a ${kind === 'dir' ? 'directory' : 'file'}`);
-    if (!this.allows(real)) throw new RunnerError(400, `${kind} is outside the allowed roots`);
+      throw refused(`path is not a ${kind === 'dir' ? 'directory' : 'file'}`);
+    if (!this.allows(real)) throw refused(`${kind} is outside the allowed roots`);
     return real;
   }
 }
