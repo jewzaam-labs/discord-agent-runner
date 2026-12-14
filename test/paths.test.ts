@@ -82,6 +82,26 @@ test('canonical rejects relative, missing, wrong-kind, outside and quarantined p
   );
 });
 
+test('every path refusal has the same message; the reason is kept for the log only', () => {
+  const refusal = (p: unknown, kind: 'dir' | 'file') => {
+    try {
+      policy.canonical(p, kind);
+    } catch (e) {
+      return [(e as Error).message, (e as { detail?: string }).detail];
+    }
+    return null;
+  };
+  const cases = [
+    refusal('sub', 'dir'),
+    refusal(path.join(root, 'nope'), 'dir'),
+    refusal(path.join(root, 'sub', 'f.txt'), 'dir'),
+    refusal(path.join(tmp, 'outside.txt'), 'file'),
+    refusal(quarantine, 'dir'),
+  ];
+  for (const c of cases) assert.equal(c?.[0], 'path not allowed');
+  assert.equal(new Set(cases.map((c) => c?.[1])).size, cases.length, 'distinct reasons for the log');
+});
+
 test('a symlink out of the root is resolved first and rejected', (t) => {
   const link = path.join(root, 'link');
   try {
