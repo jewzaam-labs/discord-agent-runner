@@ -49,6 +49,9 @@ export class Manager {
   private deps: SessionDeps;
   private file: string;
   private readOnly = false;
+  private saveFailing = false; // a failure is logged once, until a save succeeds again
+  private readOnlyLogged = false;
+  private brokenNotes = new Set<string>(); // host logs whose last write failed (logged once each)
 
   constructor(o: ManagerOptions) {
     this.o = o;
@@ -126,7 +129,11 @@ export class Manager {
   }
 
   save(): void {
-    if (this.readOnly) return void this.o.logger.write('error', 'sessions.json is from a newer version; not saved');
+    if (this.readOnly) {
+      if (!this.readOnlyLogged) this.o.logger.write('error', 'sessions.json is from a newer version; not saved');
+      this.readOnlyLogged = true;
+      return;
+    }
     try {
       const tmp = this.file + '.tmp';
       fs.writeFileSync(
@@ -137,10 +144,13 @@ export class Manager {
         },
       );
       fs.renameSync(tmp, this.file);
+      this.saveFailing = false;
     } catch (e) {
-      this.o.logger.write('error', 'sessions.json not saved; state is kept in memory', {
-        detail: (e as Error).message,
-      });
+      if (!this.saveFailing)
+        this.o.logger.write('error', 'sessions.json not saved; state is kept in memory', {
+          detail: (e as Error).message,
+        });
+      this.saveFailing = true;
     }
   }
 
@@ -168,18 +178,24 @@ export class Manager {
       promptFile,
     });
     this.o.logger.write('info', 'starting claude', { key: s.key, sessionId: s.rec.sessionId, resume });
-    const proc = startHost({
-      stateDir,
-      sessionId: s.rec.sessionId,
-      file: config.claudeCommand,
-      args,
-      cwd: s.rec.cwd,
-      env: { ...process.env },
-      log: this.hostLog(s),
-    });
     // Claude has read the prompt file once it speaks (or died): remove it. Every launch, --resume included, rewrites it above.
     const rm = () =>
       rmQuiet(promptFile, (m) => this.o.logger.write('warn', m, { key: s.key, sessionId: s.rec.sessionId }));
+    let proc: Proc;
+    try {
+      proc = startHost({
+        stateDir,
+        sessionId: s.rec.sessionId,
+        file: config.claudeCommand,
+        args,
+        cwd: s.rec.cwd,
+        env: { ...process.env },
+        log: this.hostLog(s),
+      });
+    } catch (e) {
+      rm(); // no process will ever read it
+      throw e;
+    }
     proc.once('out', rm);
     proc.once('err', rm);
     proc.once('close', rm);
@@ -199,8 +215,17 @@ export class Manager {
         detail = `${detail.slice(0, MAX_NOTE)}... (${detail.length - MAX_NOTE} more characters cut)`;
       fs.mkdirSync(path.dirname(hostLog), { recursive: true, mode: 0o700 }); // a launch refused before any host start
       fs.appendFileSync(hostLog, `${new Date().toISOString()} ${label}: ${detail}\n`, { mode: 0o600 });
-    } catch {
-      /* the summary in runner.log still stands */
+      this.brokenNotes.delete(hostLog);
+    } catch (e) {
+      // The summary in runner.log still stands; say once per log file that its detail is lost (never the text).
+      if (!this.brokenNotes.has(hostLog))
+        this.o.logger.write('warn', 'host log not written; detail lost', {
+          key: s.key,
+          sessionId: s.rec.sessionId,
+          hostLog,
+          detail: (e as Error).message,
+        });
+      this.brokenNotes.add(hostLog);
     }
     return hostLog;
   }
@@ -243,6 +268,11 @@ export class Manager {
         sessionId: s.rec.sessionId,
         detail: (e as Error).message,
       });
+      return;
+    }
+    // The lookup was async: a stop or delete meanwhile killed this host by pid and cleared its record. Do not wire it back in.
+    if (this.sessions.get(s.key) !== s || s.rec.host !== host) {
+      proc?.detach();
       return;
     }
     if (proc) {
@@ -493,6 +523,7 @@ export class Manager {
     if (!this.get(key).interrupt()) throw new RunnerError(409, 'no turn is running');
   }
 
+  /** Ends the session's process and discards its queued messages (they are not delivered by a later start). */
   stop(key: string): void {
     this.get(key).stop();
     this.waiting = this.waiting.filter((k) => k !== key);
@@ -519,7 +550,7 @@ export class Manager {
     this.save();
   }
 
-  /** Kill everything (tests, and operators who want a clean slate). */
+  /** Stop every session (tests): each loses its process and queued messages; the sessions stay mapped and nothing is saved here. */
   killAll(): void {
     for (const s of this.sessions.values()) s.stop();
   }
@@ -563,6 +594,7 @@ function isSessionRecord(r: unknown): r is SessionRecord {
     Number.isSafeInteger(h.pid) &&
     typeof h.pipe === 'string' &&
     (h.gen === undefined || isSafeName(h.gen)) &&
+    (h.claudePid === undefined || Number.isSafeInteger(h.claudePid)) &&
     (h.startTime === null || typeof h.startTime === 'string') &&
     (h.owner === null || typeof h.owner === 'string')
   );

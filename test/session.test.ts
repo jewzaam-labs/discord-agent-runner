@@ -641,3 +641,51 @@ test('stop on an attached host kills through the connection, not by pid', () => 
   t.s.stop();
   assert.deepEqual(t.killed, []);
 });
+
+test('a hello from a reattached host does not clear a turn started after the attach', () => {
+  const t = setup();
+  const p = new FakeProc();
+  t.s.attach(p);
+  t.s.deliver('x'); // flushQueue right after attach: the host has not reported this turn yet
+  p.emit('hello', { busy: false, pid: 1, claudePid: 2, bg: null });
+  assert.equal(t.s.turn, true);
+  const idle = setup();
+  const q = new FakeProc();
+  idle.s.attach(q);
+  q.emit('hello', { busy: true, pid: 1, claudePid: 2, bg: null });
+  assert.equal(idle.s.turn, true); // the host's turn is adopted
+});
+
+test('runner.log gets the summary of the first stderr chunk per process; the host log gets every chunk', () => {
+  const t = setup();
+  t.s.deliver('x');
+  for (let i = 0; i < 5; i++) t.proc().emit('err', `chunk ${i}\n`);
+  assert.equal(t.logs.filter((l) => l.msg === 'claude stderr').length, 1);
+  assert.equal(t.notes.filter((n) => n.label === 'stderr').length, 5);
+});
+
+test('the start retry is logged with the exit reason and a stderr summary', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().emit('err', 'Error: Session ID s is already in use.\nmore\n');
+  t.proc().emit('close', 1);
+  const l = t.logs.find((x) => x.msg === 'retrying start with the other session flag')!;
+  assert.equal(l.why, 'exit code 1');
+  assert.equal(l.stderrFirst, 'Error: Session ID s is already in use.');
+  assert.ok(!JSON.stringify(l).includes('more'));
+});
+
+test('claude output lines that are not JSON objects are counted per turn and logged without their text', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().emit('out', 'PROMPT-TEXT not json\n');
+  t.proc().emit('out', '[1,2]\n');
+  t.proc().out(result());
+  const l = t.logs.filter((x) => x.msg === 'claude output lines that were not JSON objects ignored');
+  assert.equal(l.length, 1);
+  assert.equal(l[0]!.lines, 2);
+  assert.equal(l[0]!.level, 'warn');
+  assert.ok(!JSON.stringify(t.logs).includes('PROMPT-TEXT'));
+  t.proc().out(result());
+  assert.equal(t.logs.filter((x) => x.msg.startsWith('claude output lines')).length, 1, 'nothing new, nothing logged');
+});

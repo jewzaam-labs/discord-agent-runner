@@ -22,25 +22,35 @@ export class EventStore {
   now: () => number;
   subscribers = new Set<(e: RunnerEvent) => void>();
   logger?: Logger;
+  private persistFailing = false; // a write failure is logged once, until a write succeeds again
   constructor(dir: string, now: () => number = Date.now, logger?: Logger) {
     this.logger = logger;
     this.file = path.join(dir, 'events.jsonl');
     this.now = now;
     try {
-      for (const line of fs.readFileSync(this.file, 'utf8').split('\n')) {
+      const text = fs.readFileSync(this.file, 'utf8');
+      let bad = 0;
+      let firstBad = 0;
+      text.split('\n').forEach((line, i) => {
+        if (!line.trim()) return;
         try {
           const e = JSON.parse(line) as RunnerEvent;
-          if (
+          if (!(
             Number.isSafeInteger(e.seq) &&
             typeof e.t === 'string' &&
             typeof e.key === 'string' &&
             typeof e.type === 'string'
-          )
-            this.events.push(e);
+          ))
+            throw new Error('not an event');
+          this.events.push(e);
         } catch {
-          /* torn or blank line */
+          if (!bad++) firstBad = i + 1;
         }
-      }
+      });
+      if (bad)
+        this.logger?.write('warn', 'events.jsonl lines skipped (torn or invalid)', { lines: bad, firstLine: firstBad });
+      // A torn last line has no newline: end it, or the next event would be appended onto it and be lost with it on the next load.
+      if (text && !text.endsWith('\n')) this.endTornLine();
     } catch (err) {
       // Only a missing file is a first start; anything else means history exists that we could not read.
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
@@ -52,13 +62,27 @@ export class EventStore {
     this.prune();
   }
 
+  private endTornLine(): void {
+    try {
+      fs.appendFileSync(this.file, '\n', { mode: 0o600 });
+    } catch (err) {
+      this.logger?.write('warn', 'events.jsonl torn last line not terminated', { detail: (err as Error).message });
+    }
+  }
+
   append(key: string, type: string, fields: Record<string, unknown> = {}): RunnerEvent {
     const e: RunnerEvent = { ...fields, seq: ++this.lastSeq, t: new Date(this.now()).toISOString(), key, type };
     this.events.push(e);
     try {
       fs.appendFileSync(this.file, JSON.stringify(e) + '\n', { mode: 0o600 });
+      this.persistFailing = false;
     } catch (err) {
-      this.logger?.write('warn', 'event not persisted; kept in memory', { seq: e.seq, detail: (err as Error).message });
+      if (!this.persistFailing)
+        this.logger?.write('warn', 'event not persisted; kept in memory', {
+          seq: e.seq,
+          detail: (err as Error).message,
+        });
+      this.persistFailing = true;
     }
     // One failing subscriber must not stop the others, or throw into the session event path that appended the event.
     for (const s of this.subscribers) {

@@ -19,8 +19,8 @@ export interface Harness {
   claudeHome: string;
   runner: Runner;
   api(method: string, url: string, body?: unknown, token?: string | null): Promise<{ status: number; json: any }>; // eslint-disable-line @typescript-eslint/no-explicit-any
-  /** Open /v1/events; resolves events matching a predicate. */
-  sse(since?: number): Sse;
+  /** Open /v1/events (optionally since=): resolves once the stream is subscribed, with a handle: events collects the SSE data, waitFor(pred) resolves the first match. */
+  sse(since?: number): Promise<Sse>;
   restart(between?: () => void): Promise<void>;
   /** Kill all sessions, stop the runner and delete the temp folders. */
   cleanup(): Promise<void>;
@@ -28,8 +28,26 @@ export interface Harness {
 
 export interface Sse {
   events: RunnerEvent[];
+  /** Socket errors of the stream (a client that failed to connect or was dropped). */
+  errors: Error[];
   waitFor(pred: (e: RunnerEvent) => boolean, ms?: number): Promise<RunnerEvent>;
   close(): void;
+}
+
+/** Run `fn` with environment variables set (undefined deletes); the previous values come back even if `fn` throws. */
+export async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
+  const prev = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  const apply = (v: Record<string, string | undefined>) => {
+    for (const [k, x] of Object.entries(v))
+      if (x === undefined) delete process.env[k];
+      else process.env[k] = x;
+  };
+  apply(vars);
+  try {
+    return await fn();
+  } finally {
+    apply(prev);
+  }
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -67,6 +85,7 @@ export async function startHarness(config: Record<string, unknown> = {}, dirs?: 
       }),
     );
   }
+  const prevFakeState = process.env.FAKE_STATE_DIR; // restored by cleanup (a harness started inside a test must not leak its own)
   process.env.FAKE_STATE_DIR = fakeState;
   const h = {
     tmp,
@@ -106,41 +125,60 @@ export async function startHarness(config: Record<string, unknown> = {}, dirs?: 
       req.on('error', reject);
       req.end(data);
     });
-  h.sse = (since) => {
-    const events: RunnerEvent[] = [];
-    const req = http.get(
-      {
-        host: '127.0.0.1',
-        port: h.runner.port,
-        path: `/v1/events${since === undefined ? '' : `?since=${since}`}`,
-        headers: { authorization: `Bearer ${h.runner.token}` },
-      },
-      (res) => {
-        let buf = '';
-        res.setEncoding('utf8');
-        res.on('data', (d: string) => {
-          buf += d;
-          let i: number;
-          while ((i = buf.indexOf('\n\n')) >= 0) {
-            const block = buf.slice(0, i);
-            buf = buf.slice(i + 2);
-            const line = block.split('\n').find((l) => l.startsWith('data: '));
-            if (line) events.push(JSON.parse(line.slice(6)));
+  h.sse = (since) =>
+    new Promise<Sse>((resolve, reject) => {
+      const events: RunnerEvent[] = [];
+      const errors: Error[] = [];
+      const req = http.get(
+        {
+          host: '127.0.0.1',
+          port: h.runner.port,
+          path: `/v1/events${since === undefined ? '' : `?since=${since}`}`,
+          headers: { authorization: `Bearer ${h.runner.token}` },
+        },
+        (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            return reject(new Error(`events stream refused: ${res.statusCode}`));
           }
-        });
-      },
-    );
-    req.on('error', () => {});
-    return {
-      events,
-      async waitFor(pred, ms = 15000) {
-        let found: RunnerEvent | undefined;
-        await waitUntil(() => !!(found = events.find(pred)), ms);
-        return found!;
-      },
-      close: () => req.destroy(),
-    };
-  };
+          let buf = '';
+          res.setEncoding('utf8');
+          res.on('data', (d: string) => {
+            buf += d;
+            let i: number;
+            while ((i = buf.indexOf('\n\n')) >= 0) {
+              const block = buf.slice(0, i);
+              buf = buf.slice(i + 2);
+              const line = block.split('\n').find((l) => l.startsWith('data: '));
+              if (line) events.push(JSON.parse(line.slice(6)));
+            }
+          });
+          // The server subscribes in the same tick as it writes the headers, so the stream is live from here on.
+          resolve({
+            events,
+            errors,
+            async waitFor(pred, ms = 15000) {
+              let found: RunnerEvent | undefined;
+              try {
+                await waitUntil(() => !!(found = events.find(pred)), ms);
+              } catch {
+                const seen = events.map((e) => `${e.key}:${e.type}`).join(', ');
+                const errs = errors.map((e) => e.message).join('; ');
+                throw new Error(
+                  `timed out waiting for an event; seen: [${seen}]${errs ? `; stream errors: ${errs}` : ''}`,
+                );
+              }
+              return found!;
+            },
+            close: () => req.destroy(),
+          });
+        },
+      );
+      // Before the headers: the caller hears about it. After: recorded, and named in waitFor's timeout message.
+      let live = false;
+      req.on('response', () => (live = true));
+      req.on('error', (e) => (live ? errors.push(e) : reject(e)));
+    });
   h.restart = async (between) => {
     await h.runner.shutdown();
     between?.();
@@ -149,6 +187,8 @@ export async function startHarness(config: Record<string, unknown> = {}, dirs?: 
   h.cleanup = async () => {
     h.runner.manager.killAll();
     await h.runner.shutdown();
+    if (prevFakeState === undefined) delete process.env.FAKE_STATE_DIR;
+    else process.env.FAKE_STATE_DIR = prevFakeState;
     await sleep(300); // hosts exit shortly after claude does
     for (let i = 0; i < 10; i++) {
       try {

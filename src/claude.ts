@@ -1,7 +1,8 @@
 // Claude Code CLI: launch arguments, stream-json parsing, the [[file:...]] reply convention.
-// Protocol facts (verified in discord-router): system/init appears only after the first user message; one `result` per turn;
+// Protocol facts (observed in discord-router's live use of claude -p; testkit/fake-claude.ts reproduces them and test/session.test.ts
+// and test/http.test.ts assert them): system/init appears only after the first user message; one `result` per turn;
 // a message sent mid-turn is folded into the running turn; AskUserQuestion arrives as a control_request only with
-// --permission-prompt-tool stdio and is answered by a control_response carrying `answers`.
+// --permission-prompt-tool stdio and is answered by a control_response carrying `answers`. Not pinned to a Claude Code version.
 
 export interface LaunchOptions {
   prefix: string[];
@@ -186,5 +187,5 @@ export function extractFiles(text: string): { text: string; requested: string[] 
 }
 
 export const FILE_HINT =
-  'File sharing: to send the user a file or screenshot, put a line `[[file:<absolute path>]]` in your final reply (one line per file, at most 10). ' +
+  `File sharing: to send the user a file or screenshot, put a line \`[[file:<absolute path>]]\` in your final reply (one line per file, at most ${MAX_FILES}). ` +
   'The line is removed from the message and the file is delivered if it lies inside the folders this runner allows.';

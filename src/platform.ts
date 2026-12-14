@@ -28,14 +28,27 @@ export function stateDir(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(os.homedir(), '.local', 'state', APP);
 }
 
-export function run(file: string, args: string[], timeout = 15000): Promise<{ code: number; stdout: string }> {
+export interface RunResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
+
+export function run(file: string, args: string[], timeout = 15000): Promise<RunResult> {
   return new Promise((resolve) => {
-    execFile(file, args, { timeout, windowsHide: true, encoding: 'utf8' }, (err, stdout) => {
+    execFile(file, args, { timeout, windowsHide: true, encoding: 'utf8' }, (err, stdout, stderr) => {
       const code = err ? (typeof err.code === 'number' ? err.code : -1) : 0;
-      resolve({ code, stdout: String(stdout ?? '') });
+      resolve({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), timedOut: !!err?.killed });
     });
   });
 }
+
+/** Why a run() failed, on one line: the exit code (or timeout) and a short excerpt of stderr. */
+export const runFailure = (r: RunResult): string => {
+  const first = r.stderr.trim().split(/\r?\n/)[0]?.trim().slice(0, 200);
+  return `${r.timedOut ? 'timed out' : `exit ${r.code}`}${first ? `: ${first}` : ''}`;
+};
 
 const ACL_TOOL = 'icacls';
 const winUser = () => `${process.env.USERDOMAIN ?? os.hostname()}\\${os.userInfo().username}`;
@@ -45,7 +58,7 @@ export async function restrictToOwner(p: string): Promise<void> {
   const dir = fs.statSync(p).isDirectory();
   if (!isWin) return fs.chmodSync(p, dir ? 0o700 : 0o600);
   const r = await run(ACL_TOOL, [p, '/inheritance:r', '/grant:r', `${winUser()}:${dir ? '(OI)(CI)F' : 'F'}`]);
-  if (r.code !== 0) throw new Error(`cannot restrict ${p} to the current user (${ACL_TOOL} exit ${r.code})`);
+  if (r.code !== 0) throw new Error(`cannot restrict ${p} to the current user (${ACL_TOOL} ${runFailure(r)})`);
 }
 
 /** ACL entries (principal names) of a path on Windows, from the ACL tool's output. */
@@ -72,7 +85,7 @@ export async function assertOwnerOnly(p: string): Promise<void> {
     return;
   }
   const r = await run(ACL_TOOL, [p]);
-  if (r.code !== 0) throw new Error(`cannot read the ACL of ${p} (${ACL_TOOL} exit ${r.code})`);
+  if (r.code !== 0) throw new Error(`cannot read the ACL of ${p} (${ACL_TOOL} ${runFailure(r)})`);
   const me = winUser().toLowerCase();
   const names = parseAcl(r.stdout, p);
   const others = names.filter((n) => n.toLowerCase() !== me);
@@ -92,10 +105,10 @@ export interface ProcInfo {
   owner: string;
 }
 
-/** Identity of a process (start time and owner), or null when it does not exist. Used to verify a session host before reattaching. */
+/** Like lookupProcess, but a failed lookup is also null (it cannot tell "gone" from "lookup broke"): only for callers that can live with that. */
 export const processInfo = (pid: number): Promise<ProcInfo | null> => lookupProcess(pid).catch(() => null);
 
-/** Like processInfo, but null means the pid is confirmed absent; a failed lookup throws. */
+/** Identity of a process (start time and owner); null means the pid is confirmed absent; a failed lookup throws. Used to verify a session host before reattaching. */
 export async function lookupProcess(pid: number): Promise<ProcInfo | null> {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (!isWin) {
@@ -115,7 +128,7 @@ export async function lookupProcess(pid: number): Promise<ProcInfo | null> {
   const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 45000);
   if (r.code === 3) return null; // the script's "no such process"
   const [startTime, owner] = r.stdout.trim().split('|');
-  if (r.code !== 0 || !startTime || !owner) throw new Error(`process lookup failed (exit ${r.code})`);
+  if (r.code !== 0 || !startTime || !owner) throw new Error(`process lookup failed (${runFailure(r)})`);
   return { startTime, owner: owner.toLowerCase() };
 }
 

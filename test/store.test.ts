@@ -159,3 +159,31 @@ test('the log rotates at the size limit, keeps 5 files, and logIds stay monotoni
   fs.renameSync(f, f + '.1');
   assert.equal(new Logger(d, true).last, last);
 });
+
+test('a torn last line is terminated on load: the next event survives a reload, and the skipped line is logged', () => {
+  const d = dir();
+  const l = new Logger(d, true);
+  new EventStore(d, Date.now, l).append('k', 't');
+  fs.appendFileSync(path.join(d, 'events.jsonl'), '{"seq":2,"t":');
+  const s = new EventStore(d, Date.now, l);
+  assert.equal(s.lastSeq, 1);
+  s.append('k', 'u');
+  assert.deepEqual(
+    new EventStore(d).events.map((e) => e.type),
+    ['t', 'u'],
+  );
+  const skipped = fs
+    .readFileSync(l.file, 'utf8')
+    .split('\n')
+    .filter((x) => x.includes('lines skipped'));
+  assert.equal(skipped.length, 1);
+  assert.deepEqual([JSON.parse(skipped[0]!).lines, JSON.parse(skipped[0]!).firstLine], [1, 2]);
+});
+
+test('log fields cannot overwrite the reserved logId, t, level and msg', () => {
+  const l = new Logger(dir(), true);
+  const id = l.write('warn', 'real message', { logId: 999, t: 'x', level: 'error', msg: 'fake', extra: 1 });
+  const e = JSON.parse(fs.readFileSync(l.file, 'utf8').trim());
+  assert.deepEqual([e.logId, e.level, e.msg, e.extra], [id, 'warn', 'real message', 1]);
+  assert.match(e.t, /^\d{4}-/);
+});

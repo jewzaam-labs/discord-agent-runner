@@ -14,6 +14,8 @@ export interface ServerOptions {
   store: EventStore;
   token: string;
   version: string;
+  /** False while the runner is still reattaching to its hosts: every route but health answers 503. */
+  ready?: () => boolean;
   /** Test hook: SSE backlog (bytes) above which a slow client is dropped. */
   sseBacklogMax?: number;
 }
@@ -193,6 +195,7 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
     }
     if (!authed) return send(res, 401, { error: 'missing or wrong bearer token' });
     if (manager.closing) return send(res, 503, { error: 'runner is shutting down' });
+    if (o.ready && !o.ready()) return send(res, 503, { error: 'runner is starting' });
 
     if (url.pathname === '/v1/events' && method === 'GET') return events(req, res, url);
     if (url.pathname === '/v1/sessions' && method === 'GET') return send(res, 200, manager.list());

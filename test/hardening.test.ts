@@ -8,7 +8,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { defaultConfig, parseConfig } from '../src/config.ts';
 import { Logger } from '../src/log.ts';
-import { ensureOwnerDir, isWin, killTree, run } from '../src/platform.ts';
+import { ensureOwnerDir, isWin, killTree, restrictToOwner, run } from '../src/platform.ts';
+import { startRunner } from '../src/runner.ts';
 import { startHarness } from '../testkit/harness.ts';
 
 test('config rejects unknown keys and relative quarantine paths', () => {
@@ -131,5 +132,28 @@ test('sessions.json: version is written, invalid records are skipped, a newer ve
     assert.ok(fs.readdirSync(h.stateDir).some((f) => f.startsWith('sessions.json.newer-')));
   } finally {
     await h.cleanup();
+  }
+});
+
+test('a second runner that cannot bind its port leaves the live hosts with the first runner', async () => {
+  const h = await startHarness();
+  const cfg2 = fs.mkdtempSync(path.join(os.tmpdir(), 'dar-second-'));
+  try {
+    await restrictToOwner(cfg2);
+    const first = JSON.parse(fs.readFileSync(path.join(h.configDir, 'config.json'), 'utf8'));
+    fs.writeFileSync(path.join(cfg2, 'config.json'), JSON.stringify({ ...first, port: h.runner.port }));
+    await h.api('PUT', '/v1/sessions/one', { model: 'sonnet', cwd: h.root });
+    const sse = await h.sse(0);
+    await h.api('POST', '/v1/sessions/one/messages', { text: 'remember a' });
+    await sse.waitFor((e) => e.key === 'one' && e.type === 'turn.finished');
+    await assert.rejects(startRunner({ configDir: cfg2, stateDir: h.stateDir, quiet: true }), /EADDRINUSE/);
+    // The host still talks to the first runner (a takeover would have dropped it and ended the session in error).
+    await h.api('POST', '/v1/sessions/one/messages', { text: 'what word' });
+    await sse.waitFor((e) => e.key === 'one' && e.type === 'assistant.text' && e.text === 'a');
+    assert.ok(!sse.events.some((e) => e.type === 'session.error'));
+    sse.close();
+  } finally {
+    await h.cleanup();
+    fs.rmSync(cfg2, { recursive: true, force: true });
   }
 });

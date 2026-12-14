@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { newSession, sleep, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
+import { newSession, sleep, startHarness, waitUntil, withEnv, type Harness } from '../testkit/harness.ts';
 
 let h: Harness;
 before(async () => {
@@ -49,20 +49,25 @@ describe('auth and health', () => {
   });
 
   test('401s are logged once per minute per address, without the token or query', async () => {
-    const logged = () =>
-      fs
-        .readFileSync(path.join(h.stateDir, 'runner.log'), 'utf8')
-        .split('\n')
-        .filter((l) => l.includes('unauthorized request'));
-    for (let i = 0; i < 3; i++) await h.api('GET', '/v1/sessions?x=1', undefined, 'secret-wrong-token');
-    // Every 401 in this file comes from one address within a minute, the earlier auth test's included.
-    assert.equal(logged().length, 1);
-    const last = JSON.parse(logged().at(-1)!);
-    assert.equal(last.level, 'warn');
-    assert.equal(last.method, 'GET');
-    assert.match(last.path, /^\/v1\/[a-z]+$/); // no query string
-    assert.ok(last.remote);
-    assert.ok(!fs.readFileSync(path.join(h.stateDir, 'runner.log'), 'utf8').includes('secret-wrong-token'));
+    // Its own runner and runner.log: the count must not depend on which 401s other tests in this file caused.
+    const own = await startHarness();
+    try {
+      const log = () => fs.readFileSync(path.join(own.stateDir, 'runner.log'), 'utf8');
+      const logged = () =>
+        log()
+          .split('\n')
+          .filter((l) => l.includes('unauthorized request'));
+      for (let i = 0; i < 3; i++) await own.api('GET', '/v1/sessions?x=1', undefined, 'secret-wrong-token');
+      assert.equal(logged().length, 1);
+      const last = JSON.parse(logged().at(-1)!);
+      assert.equal(last.level, 'warn');
+      assert.equal(last.method, 'GET');
+      assert.match(last.path, /^\/v1\/[a-z]+$/); // no query string
+      assert.ok(last.remote);
+      assert.ok(!log().includes('secret-wrong-token'));
+    } finally {
+      await own.cleanup();
+    }
   });
 });
 
@@ -136,7 +141,7 @@ describe('session mapping', () => {
 
 describe('turns', () => {
   test('a message streams accepted, text, files and the turn result; the process stays live', async () => {
-    const sse = h.sse();
+    const sse = await h.sse();
     await newSession(h, 't1');
     const secret = path.join(h.root, 'shot.txt');
     fs.writeFileSync(secret, 'x');
@@ -180,7 +185,7 @@ describe('turns', () => {
   });
 
   test('a mid-turn message is folded into the running turn (one result)', async () => {
-    const sse = h.sse();
+    const sse = await h.sse();
     await newSession(h, 't3');
     await say('t3', 'SLOW 400');
     await say('t3', 'second');
@@ -192,7 +197,7 @@ describe('turns', () => {
   });
 
   test('interrupt ends a running turn; 409 when none runs', async () => {
-    const sse = h.sse();
+    const sse = await h.sse();
     await newSession(h, 't4');
     assert.equal((await h.api('POST', '/v1/sessions/t4/interrupt')).status, 409);
     await say('t4', 'SLOW 30000');
@@ -205,7 +210,7 @@ describe('turns', () => {
   });
 
   test('a question keeps the session running until answered', async () => {
-    const sse = h.sse();
+    const sse = await h.sse();
     await newSession(h, 't5');
     assert.equal((await h.api('POST', '/v1/sessions/t5/answer', { requestId: 'nope', answers: {} })).status, 409);
     await say('t5', 'ASK');
@@ -236,7 +241,7 @@ describe('turns', () => {
   });
 
   test('a usage-limit reply emits limit.reached', async () => {
-    const sse = h.sse();
+    const sse = await h.sse();
     await newSession(h, 't7');
     await say('t7', 'LIMIT');
     await sse.waitFor((e) => e.key === 't7' && e.type === 'limit.reached');
@@ -244,7 +249,7 @@ describe('turns', () => {
   });
 
   test('stop ends the process, the next message resumes with --resume', async () => {
-    const sse = h.sse();
+    const sse = await h.sse();
     await newSession(h, 't8');
     await say('t8', 'remember pineapple');
     await sse.waitFor((e) => e.key === 't8' && e.type === 'turn.finished');
@@ -258,7 +263,7 @@ describe('turns', () => {
   });
 
   test('changing model restarts a live session with --resume', async () => {
-    const sse = h.sse();
+    const sse = await h.sse();
     await newSession(h, 't9');
     await say('t9', 'remember kiwi');
     await sse.waitFor((e) => e.key === 't9' && e.type === 'turn.finished');
@@ -289,12 +294,12 @@ describe('turns', () => {
   });
 
   test('a start failure is a session.error with a logRef; stderr never reaches events', async () => {
-    const sse = h.sse();
+    const sse = await h.sse();
     await newSession(h, 't11');
-    process.env.FAKE_BOOM = '1';
-    await say('t11', 'hi');
-    const err = await sse.waitFor((e) => e.key === 't11' && e.type === 'session.error');
-    delete process.env.FAKE_BOOM;
+    const err = await withEnv({ FAKE_BOOM: '1' }, async () => {
+      await say('t11', 'hi');
+      return sse.waitFor((e) => e.key === 't11' && e.type === 'session.error');
+    });
     assert.equal(err.code, 'spawn_failed');
     assert.ok(!JSON.stringify(sse.events).includes('boom'));
     const logged = fs
@@ -315,12 +320,12 @@ describe('turns', () => {
   });
 
   test('runner.log gets a stderr summary (first line, 120 chars, byte count); the full tail goes to the host log only', async () => {
-    const sse = h.sse();
+    const sse = await h.sse();
     await newSession(h, 't11b');
-    process.env.FAKE_BOOM = 'e'.repeat(2000) + '\nSECONDLINE';
-    await say('t11b', 'hi');
-    const err = await sse.waitFor((e) => e.key === 't11b' && e.type === 'session.error');
-    delete process.env.FAKE_BOOM;
+    const err = await withEnv({ FAKE_BOOM: 'e'.repeat(2000) + '\nSECONDLINE' }, async () => {
+      await say('t11b', 'hi');
+      return sse.waitFor((e) => e.key === 't11b' && e.type === 'session.error');
+    });
     sse.close();
     const entry = fs
       .readFileSync(path.join(h.stateDir, 'runner.log'), 'utf8')
@@ -377,7 +382,7 @@ describe('events', () => {
 describe('cap', () => {
   test('beyond the cap messages queue as pending, in arrival order, and start when a slot frees', async () => {
     h.runner.manager.killAll();
-    const sse = h.sse();
+    const sse = await h.sse();
     for (const k of ['c1', 'c2', 'c3', 'c4']) await newSession(h, k);
     await say('c1', 'SLOW 1500');
     await say('c2', 'SLOW 1500');

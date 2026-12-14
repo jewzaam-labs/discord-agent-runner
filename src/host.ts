@@ -1,10 +1,13 @@
 // Session host: a detached process that owns ONE Claude Code child so the runner can restart without killing it.
 // Usage: node host.ts <cfg.json>   cfg: { file, args, cwd, pipe, secretFile, capBytes }
 // The runner talks to us over a named pipe (Windows) or Unix socket in an owner-only folder (Linux), newline-delimited JSON:
-//   host -> runner: {n:nonce} first frame on every connection
-//   runner -> host: {a:HMAC(secret,nonce||'runner'),n:runnerNonce} mandatory reply | {i:str} write to claude stdin | {k:1} kill claude and exit
-//   host -> runner: {a:HMAC(secret,runnerNonce||'host')} proves the host knows the secret, then {h:{busy,pid,claudePid,bg}} hello | {o:str} claude stdout | {e:str} claude stderr | {w:str} host problem | {x:code} claude exited
-// While no runner is connected, output is buffered (capped, oldest dropped) and replayed on the next connect.
+//   host -> runner: {n:hostNonce} first frame on every connection
+//   runner -> host: {a:proof,n:runnerNonce} mandatory reply | {i:str} write to claude stdin | {k:1} kill claude and exit | {ak:1} the replay was processed
+//   host -> runner: {a:proof} proves the host knows the secret, then {h:{busy,pid,claudePid,bg}} hello | {o:str} claude stdout | {e:str} claude stderr
+//     | {w:str} host problem | {x:code} claude exited | {r:1} end of the replay
+//   proof = HMAC(secret, JSON[role, hostNonce, runnerNonce, endpoint]) with role 'runner' or 'host' (see handshake.ts).
+// While no runner is connected, output is buffered (capped, oldest dropped) and replayed on the next connect; after the replay
+// the buffer is kept until the runner answers {ak:1}.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -13,6 +16,7 @@ import { isWin, killTree } from './platform.ts';
 
 const GRACE_MS = 60 * 60 * 1000; // claude gone and nobody collected the exit: leave after this
 const AUTH_MS = 5000;
+const EXIT_DRAIN_MS = 500;
 const PREAUTH_MAX_BYTES = 1024; // the auth frame is about 60 bytes
 const PREAUTH_MAX_SOCKETS = 4;
 const MAX_LINE = 32 * 1024 * 1024; // longest claude stdout line the busy scan keeps in memory
@@ -61,6 +65,8 @@ function main(): void {
     cwd: cfg.cwd,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
+    // Linux: claude leads its own process group, so killTree(claude.pid) reaches its tool children. Windows: the child stays in the
+    // host's job/group so that killTree's taskkill /T reaches it; a detached claude would be orphaned when the host is killed.
     detached: !isWin,
   });
   let client: net.Socket | null = null;
@@ -128,17 +134,19 @@ function main(): void {
   });
   claude.stderr.on('data', (d: string) => emit({ e: d }));
   claude.stdin.on('error', (e) => note('claude stdin error', e.message));
-  claude.on('error', (e) => {
-    exited = -1;
-    emit({ w: `claude failed to start: ${e.message}` });
-    emit({ x: -1 });
-    setTimeout(bye, GRACE_MS).unref();
-  });
-  claude.on('close', (code) => {
-    exited = code ?? -1;
-    emit({ x: exited });
+  // Report the exit once: a spawn failure fires 'error' and may fire 'close' as well.
+  const finish = (code: number, problem?: string) => {
+    if (exited !== null) return;
+    exited = code;
+    if (problem) emit({ w: problem });
+    emit({ x: code });
     setTimeout(bye, client ? 2000 : GRACE_MS).unref();
-  });
+  };
+  claude.on('error', (e) => finish(-1, `claude failed to start: ${e.message}`));
+  // 'close' waits for every holder of claude's stdio pipes: a grandchild that outlives claude would delay the report forever.
+  // After 'exit' the already written output gets a moment to drain, then the exit is reported.
+  claude.on('exit', (code) => void setTimeout(() => finish(code ?? -1), EXIT_DRAIN_MS).unref());
+  claude.on('close', (code) => finish(code ?? -1));
 
   const unauthed = new Map<net.Socket, number>(); // socket -> connect time; insertion order = age
   const server = net.createServer((c) => {

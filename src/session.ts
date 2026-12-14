@@ -107,6 +107,8 @@ export class Session {
   private retried = false;
   private interrupting = false;
   private stderr = '';
+  private stderrLogged = false; // runner.log gets the summary of the first stderr chunk of a process; the host log has them all
+  private unparsed = 0; // claude stdout lines that were not JSON objects, since the last report
   private lastUsage: Msg | null = null;
   private lastModel: string | null = null;
   private held: string | null = null; // latest assistant text of the turn, not yet known to be the final one
@@ -237,7 +239,7 @@ export class Session {
     else delete this.rec.ask;
   }
 
-  /** End the process; the next message resumes the session. */
+  /** End the process; the next message resumes the session. Queued messages are discarded, not delivered by that next start. */
   stop(): void {
     this.rec.queue = [];
     this.teardown(true);
@@ -286,9 +288,9 @@ export class Session {
     if (rec0) this.setAsk(rec0.question, rec0.input);
     proc.on('hello', (h: Hello) => {
       if (this.proc !== proc) return;
-      this.turn = h.busy;
+      this.turn ||= h.busy; // a message delivered after attach already started a turn the host has not heard of yet
       if (h.bg) this.line(h.bg);
-      if (!h.busy) this.armIdle();
+      if (!this.turn) this.armIdle();
       this.touch();
     });
   }
@@ -325,7 +327,7 @@ export class Session {
   }
 
   // resume=false: --session-id; true: --resume. We cannot always know which holds (a first turn that died may or may not have been
-  // persisted), so closed() retries ONCE with the other flag on the matching start error.
+  // persisted), so closed() retries ONCE: with the other flag on the matching start error, with the same flag on a Windows DLL-init exit.
   private launch(resume: boolean): boolean {
     this.resuming = resume;
     this.sawOutput = false;
@@ -347,6 +349,8 @@ export class Session {
     this.proc = proc;
     this.rec.host = proc.host;
     this.stderr = '';
+    this.stderrLogged = false;
+    this.unparsed = 0;
     this.bg = 0;
     this.procCost = this.rec.procCost = 0;
     this.lines = new LineSplitter();
@@ -362,7 +366,8 @@ export class Session {
     proc.on('err', (d: string) => {
       if (this.proc !== proc) return;
       this.stderr = tail(this.stderr + d, 4000);
-      this.log('claude stderr', stderrSummary(d), 'warn');
+      if (!this.stderrLogged) this.log('claude stderr', stderrSummary(d), 'warn');
+      this.stderrLogged = true;
       this.deps.hostNote(this, 'stderr', d.trimEnd());
     });
     proc.on('info', () => this.proc === proc && this.deps.save());
@@ -371,6 +376,7 @@ export class Session {
 
   private closed(proc: Proc, why: string) {
     if (this.proc !== proc) return; // we stopped it ourselves
+    this.reportUnparsed();
     const wasTurn = this.turn;
     const dllInit = DLL_INIT.test(why);
     if (wasTurn && !this.sawOutput && !this.retried && (dllInit || startErrorFor(this.resuming).test(this.stderr))) {
@@ -379,7 +385,11 @@ export class Session {
       this.proc = null;
       this.pending = [];
       const flag = dllInit ? this.resuming : !this.resuming;
-      this.log('retrying start with the other session flag', { flag: flag ? '--resume' : '--session-id' });
+      this.log('retrying start with the other session flag', {
+        flag: flag ? '--resume' : '--session-id',
+        why,
+        ...stderrSummary(this.stderr),
+      });
       if (!this.launch(flag)) {
         // launch() reported spawn_failed; keep the messages for the next start and close the turn
         this.rec.queue.unshift(...msgs.map((text) => ({ text, redeliver: true as const }))); // already accepted once
@@ -415,7 +425,10 @@ export class Session {
 
   private handleLine(l: string) {
     const e = parseLine(l);
-    if (!e) return;
+    if (!e) {
+      this.unparsed++; // reported with the turn result; never the line, which may hold prompts
+      return;
+    }
     this.activity();
     const top = !e.parent_tool_use_id;
     if (e.type === 'assistant' && top) {
@@ -457,7 +470,14 @@ export class Session {
     }
   }
 
+  private reportUnparsed() {
+    if (this.unparsed)
+      this.log('claude output lines that were not JSON objects ignored', { lines: this.unparsed }, 'warn');
+    this.unparsed = 0;
+  }
+
   private result(e: Msg) {
+    this.reportUnparsed();
     const interrupted = this.interrupting && e.subtype === 'error_during_execution';
     const isError = !interrupted && (!!e.is_error || e.subtype !== 'success');
     if (isError) {
@@ -502,6 +522,7 @@ export class Session {
       }
       if (requested.length > MAX_FILES) this.refuseFile(`more than ${MAX_FILES} files`);
     }
+    // Any result: whether claude marks a usage-limit stop as is_error is not verified, and LIMIT_RE needs the exact reset phrase.
     const limitText = typeof e.result === 'string' ? e.result : '';
     if (LIMIT_RE.test(limitText)) {
       const at = parseReset(limitText);

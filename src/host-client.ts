@@ -7,7 +7,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nonce, proof, sameProof } from './handshake.ts';
-import { isWin, killTree, lookupProcess, processInfo, rmQuiet } from './platform.ts';
+import { isWin, killTree, lookupProcess, rmQuiet } from './platform.ts';
 
 export interface HostRecord {
   sessionId: string;
@@ -17,6 +17,8 @@ export interface HostRecord {
   pipe: string;
   /** Unique per host start; names its secret and cfg files. Absent in records from before it existed. */
   gen?: string;
+  /** The claude pid from the host's hello (Linux: also its process group id), so a hard kill of a hung host can reach claude too. */
+  claudePid?: number;
 }
 
 export interface Hello {
@@ -52,18 +54,36 @@ export const probes = {
   win: isWin,
   /** Linux: how long the host gets after SIGTERM before its group is SIGKILLed. */
   graceMs: 1000,
+  /** Linux: parent pid of a process (null when unknown), to confirm claude is still the child of the host being killed. */
+  ppid: (pid: number): number | null => {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]) || null;
+    } catch {
+      return null;
+    }
+  },
+  /** Identity lookup attempts and the pause before the next one (startHost). */
+  identityTries: 3,
+  identityPauseMs: 250,
 };
 /** Secret files whose host is still being killed by pid: removeHostFiles must leave them until the host is gone. */
 const killing = new Set<string>();
 
 // Unique per host start (128 random bits): a restarted session must never reach the old host that is still dying.
 // The name is not a secret on Windows (local users can enumerate pipes); the HMAC handshake protects the host and the
-// admission rule limits starvation. Linux: 4 + 1 + 32 + 5 chars keeps the socket path far below the 108-byte limit.
+// admission rule limits starvation. Linux: the file name is 4 + 1 + 32 + 5 chars, but the state folder prefix counts too and a
+// Unix socket path must stay under sun_path (108 bytes with the NUL): an overlong path is refused here with a clear message.
+export const MAX_SOCKET_PATH = 100;
 const endpoint = (state: string, sessionId: string) => {
   const rnd = nonce();
-  return isWin
-    ? `\\\\.\\pipe\\dar-${sessionId}-${rnd}`
-    : path.join(hostsDir(state), `${sessionId.slice(0, 4)}-${rnd}.sock`);
+  if (probes.win) return `\\\\.\\pipe\\dar-${sessionId}-${rnd}`;
+  const p = path.join(hostsDir(state), `${sessionId.slice(0, 4)}-${rnd}.sock`);
+  if (Buffer.byteLength(p) > MAX_SOCKET_PATH)
+    throw new Error(
+      `host socket path is ${Buffer.byteLength(p)} bytes, over the ${MAX_SOCKET_PATH}-byte limit of a Unix socket path: use a shorter state folder`,
+    );
+  return p;
 };
 
 export class HostProc extends EventEmitter implements Proc {
@@ -131,6 +151,10 @@ export class HostProc extends EventEmitter implements Proc {
             for (const q of this.queue.splice(0)) s.write(q);
           } else if (f.h) {
             this.hello = true;
+            if (Number.isSafeInteger(f.h.claudePid) && f.h.claudePid > 0 && f.h.claudePid !== host.claudePid) {
+              host.claudePid = f.h.claudePid;
+              this.emit('info'); // the record changed: the Session saves it
+            }
             this.emit('hello', f.h);
           } else if (f.o != null) this.emit('out', f.o);
           else if (f.e != null) this.emit('err', f.e);
@@ -239,7 +263,11 @@ export async function killHostByPid(
       gone = (await check()) === 'gone';
       if (!gone && !hard && (i + 1) * 100 >= probes.graceMs) {
         hard = true;
+        // Linux: claude leads its own process group, which a SIGKILL of the host's group does not reach. While the host is
+        // alive claude's parent is the host, which is what rules out a reused pid.
+        const cg = host.claudePid && probes.ppid(host.claudePid) === pid ? host.claudePid : 0;
         signal(-pid, 'SIGKILL');
+        if (cg) signal(-cg, 'SIGKILL');
       }
     }
     if (!gone) log?.('host still running after kill; secret kept', { hostPid: pid });
@@ -261,15 +289,19 @@ export interface StartOptions {
   log?: HostLog;
 }
 
-/** Start a detached host that runs claude, and connect to it. */
+/**
+ * Start a detached host that runs claude, and connect to it.
+ * Precondition: the hosts folder is owner-only (startRunner makes it so with ensureOwnerDir); the secret and the launch config
+ * written here rely on it, on Windows through the folder's ACL.
+ */
 export function startHost(o: StartOptions): Proc {
   const dir = hostsDir(o.stateDir);
+  const pipe = endpoint(o.stateDir, o.sessionId); // first: an unusable endpoint must leave no file behind
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const secret = randomBytes(32).toString('base64url');
   const gen = randomBytes(8).toString('hex');
   const secretFile = secretPath(o.stateDir, o.sessionId, gen);
   fs.writeFileSync(secretFile, secret, { mode: 0o600 });
-  const pipe = endpoint(o.stateDir, o.sessionId);
   const cfg = path.join(dir, `${o.sessionId}.${gen}.cfg.json`);
   fs.writeFileSync(
     cfg,
@@ -283,6 +315,11 @@ export function startHost(o: StartOptions): Proc {
     }),
     { mode: 0o600 },
   );
+  // No host will ever read these if the spawn fails (now or asynchronously): do not leave the secret and the launch config behind.
+  const dropLaunchFiles = () => {
+    rmQuiet(secretFile, () => {});
+    rmQuiet(cfg, () => {});
+  };
   // The host's stdout/stderr (its fatal-exit lines, crashes) go to an owner-only per-session file.
   let child;
   try {
@@ -298,9 +335,7 @@ export function startHost(o: StartOptions): Proc {
       fs.closeSync(logFd);
     }
   } catch (e) {
-    // No host will ever read these: do not leave the secret and the launch config behind.
-    rmQuiet(secretFile, () => {});
-    rmQuiet(cfg, () => {});
+    dropLaunchFiles();
     throw e;
   }
   child.unref();
@@ -308,22 +343,34 @@ export function startHost(o: StartOptions): Proc {
   const proc = new HostProc(host, secret, 10000, o.log, o.stateDir);
   child.on('error', (e) => {
     proc.note(`host spawn: ${e.message}`);
+    dropLaunchFiles();
     proc.finish(-1);
   });
-  proc.ready = processInfo(host.pid)
-    .catch((e: unknown) => {
-      o.log?.('host identity lookup failed', { hostPid: host.pid, detail: String((e as Error)?.message ?? e) });
-      return null;
-    })
-    .then((i) => {
-      if (i) Object.assign(host, i);
+  proc.ready = recordIdentity(host, o.log).then(() => void proc.emit('info'));
+  return proc;
+}
+
+/** Record the host's start time and owner. A failed lookup is retried (it can fail transiently under load) and logged with its cause. */
+async function recordIdentity(host: HostRecord, log?: HostLog): Promise<void> {
+  for (let i = 1; ; i++) {
+    try {
+      const info = await probes.lookup(host.pid);
+      if (info) Object.assign(host, info);
       else
-        o.log?.('host identity lookup returned nothing; reattach after a runner restart will fail', {
+        log?.('host identity lookup returned nothing; reattach after a runner restart will fail', {
           hostPid: host.pid,
         });
-      proc.emit('info');
-    });
-  return proc;
+      return;
+    } catch (e) {
+      log?.('host identity lookup failed', {
+        hostPid: host.pid,
+        attempt: i,
+        detail: String((e as Error)?.message ?? e),
+      });
+      if (i >= probes.identityTries) return;
+      await new Promise((r) => setTimeout(r, probes.identityPauseMs * i));
+    }
+  }
 }
 
 /** Thrown by reattachHost when the process lookup itself keeps failing: the host may still be alive, so nothing is concluded. */
