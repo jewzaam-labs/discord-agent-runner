@@ -61,7 +61,7 @@ export class LineSplitter {
   }
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
+// biome-ignore lint/suspicious/noExplicitAny: Claude stream-json frames are untyped
 export type Msg = Record<string, any>;
 
 export function parseLine(line: string): Msg | null {

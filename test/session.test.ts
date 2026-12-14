@@ -7,7 +7,7 @@ import { Session, type ErrorCode, type SessionDeps, type SessionRecord } from '.
 
 class FakeProc extends EventEmitter implements Proc {
   host = { sessionId: 's', pid: 1, startTime: '1', owner: 'me', pipe: 'p' };
-  writes: any[] = []; // eslint-disable-line @typescript-eslint/no-explicit-any
+  writes: any[] = [];
   killed = false;
   detached = false;
   reason?: string;
@@ -518,7 +518,7 @@ test('a failed delivery from flushQueue keeps the message queued and announces t
   t.ctl.throwLaunch = true;
   t.s.flushQueue();
   const last = t.events.filter((e) => e.type === 'session.updated').at(-1);
-  assert.equal((last?.session as { queued: number }).queued, 2);
+  assert.equal((last!.session as { queued: number }).queued, 2);
   assert.equal(t.saves.at(-1), 2, 'saved state still holds both');
 });
 

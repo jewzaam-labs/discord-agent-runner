@@ -24,7 +24,8 @@ make install    # npm ci --ignore-scripts
 ## Usage
 
 ```bash
-npm start             # or: node src/main.ts
+npm start             # or: node src/main.ts, or make run
+npm start -- --help   # options: --debug, -q/--quiet, --log-file PATH, --dryrun
 ```
 
 The first start creates the per-user config folder, `config.json` with defaults and the bearer `token`, then listens on `http://127.0.0.1:8420`. Install, configuration, logs and troubleshooting: [docs/operations.md](docs/operations.md).

@@ -4,7 +4,7 @@ import path from 'node:path';
 import type http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, loadToken, type Config } from './config.ts';
-import { Logger } from './log.ts';
+import { Logger, type Level } from './log.ts';
 import { Manager } from './manager.ts';
 import { PathPolicy } from './paths.ts';
 import { hostsDir } from './host-client.ts';
@@ -29,6 +29,10 @@ export interface RunnerOptions {
   stateDir?: string;
   claudeHome?: string;
   quiet?: boolean;
+  /** Minimum log level, default info. */
+  logLevel?: Level;
+  /** Log file instead of <state>/runner.log; its folder is created if missing. */
+  logFile?: string;
 }
 
 const version = (logger: Logger): string => {
@@ -59,7 +63,13 @@ export async function startRunner(opts: RunnerOptions = {}): Promise<Runner> {
   // The runner's own config (token) and state (host secrets) are never deliverable or usable as cwd, even under an allowed root.
   // A root inside either folder makes PathPolicy throw, so the runner refuses to start.
   const policy = new PathPolicy(config.allowedRoots, [...config.quarantine, cdir, sdir]);
-  const logger = new Logger(sdir, opts.quiet);
+  if (opts.logFile) fs.mkdirSync(path.dirname(opts.logFile), { recursive: true });
+  const logger = new Logger(sdir, opts.quiet, { level: opts.logLevel, file: opts.logFile });
+  logger.write('debug', 'config loaded', {
+    cap: config.cap,
+    idleMinutes: config.idleMinutes,
+    roots: config.allowedRoots.length,
+  });
   const store = new EventStore(sdir, Date.now, logger);
   // The own-identity lookup can fail transiently under load (PowerShell start-up); retry before refusing to start.
   let me = await processInfo(process.pid);

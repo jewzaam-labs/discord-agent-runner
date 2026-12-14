@@ -25,5 +25,7 @@ jobs:
           cache: npm
       - name: Check formatting
         run: make test-format
+      - name: Lint
+        run: make test-lint
       - name: Type check
         run: make test-typecheck

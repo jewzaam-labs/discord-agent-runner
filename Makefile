@@ -1,9 +1,9 @@
 # Quality gate for a TypeScript-on-Node project. Node runs .ts directly (type stripping); tsc only type-checks.
-.PHONY: check help install install-dev format test-unit test-coverage test-format test-typecheck clean
+.PHONY: check help install install-dev uninstall run format test-lint test-unit test-coverage test-format test-typecheck clean
 
 NPM ?= npm
 
-check: test-format test-typecheck test-coverage  ## Run full quality gate (default)
+check: test-format test-lint test-typecheck test-coverage  ## Run full quality gate (default)
 
 .DEFAULT_GOAL := check
 
@@ -17,11 +17,20 @@ install: node_modules  ## Install locked dependencies (no install scripts)
 
 install-dev: install  ## Same as install (all dependencies are dev dependencies)
 
+uninstall:  ## Remove installed dependencies
+	rm -rf node_modules
+
+run: install  ## Run the runner (pass options with ARGS="--debug")
+	$(NPM) start --silent -- $(ARGS)
+
 format: install  ## Rewrite sources with prettier
 	$(NPM) run --silent format
 
 test-format: install  ## Check formatting
 	$(NPM) run --silent format:check
+
+test-lint: install  ## Lint with biome (warnings fail)
+	$(NPM) run --silent lint
 
 test-typecheck: install  ## Type check with tsc
 	$(NPM) run --silent typecheck
@@ -30,7 +39,7 @@ test-unit: install  ## Run unit tests
 	$(NPM) test --silent
 
 test-coverage: install  ## Run unit tests with an 80% line coverage threshold
-	node --test --test-timeout=120000 --experimental-test-coverage --test-coverage-lines=80 --test-coverage-exclude="test/**" "test/**/*.test.ts"
+	node --test --test-timeout=120000 --experimental-test-coverage --test-coverage-lines=80 --test-coverage-exclude="test/**" --test-coverage-exclude="testkit/**" "test/**/*.test.ts"
 
 clean:  ## Remove installed dependencies and coverage output
 	rm -rf node_modules coverage

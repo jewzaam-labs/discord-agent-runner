@@ -230,7 +230,7 @@ export async function killHostByPid(
   const { pid, startTime, owner } = host;
   // 'unknown' (failed lookup, or no recorded identity for a live pid) is never treated as gone.
   const check = async (): Promise<'same' | 'gone' | 'unknown'> => {
-    let i;
+    let i: Awaited<ReturnType<typeof probes.lookup>>;
     try {
       i = await probes.lookup(pid);
     } catch (e) {
@@ -321,7 +321,7 @@ export function startHost(o: StartOptions): Proc {
     rmQuiet(cfg, () => {});
   };
   // The host's stdout/stderr (its fatal-exit lines, crashes) go to an owner-only per-session file.
-  let child;
+  let child: ReturnType<typeof spawn>;
   try {
     const logFd = fs.openSync(hostLogPath(o.stateDir, o.sessionId), 'a', 0o600);
     try {

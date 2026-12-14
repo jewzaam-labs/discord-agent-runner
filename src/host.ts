@@ -36,7 +36,7 @@ interface HostConfig {
 
 // Fatal exits leave one line in the host's log file (stderr goes there, see startHost).
 const die = (msg: string): never => {
-  process.stderr.write(`${new Date().toISOString()} host ${process.pid}: ${msg}\n`);
+  process.stderr.write(`${new Date().toISOString()} error host ${process.pid}: ${msg}\n`);
   process.exit(1);
 };
 
@@ -51,7 +51,8 @@ const note = (kind: string, detail = ''): void => {
   }
   noted.set(kind, { t: now, n: 0 });
   const more = e?.n ? ` (${e.n} more since the last line)` : '';
-  process.stderr.write(`${new Date(now).toISOString()} host ${process.pid}: ${kind}${detail ? `: ${detail}` : ''}${more}
+  process.stderr
+    .write(`${new Date(now).toISOString()} warn host ${process.pid}: ${kind}${detail ? `: ${detail}` : ''}${more}
 `);
 };
 

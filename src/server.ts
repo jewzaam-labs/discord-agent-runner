@@ -23,8 +23,9 @@ export interface ServerOptions {
 const MAX_BODY = 4 * 1024 * 1024;
 const MAX_SSE_BACKLOG = 8 * 1024 * 1024;
 const KEEPALIVE_MS = 15000;
-const UNAUTH_LOG_MS = 60000;
-const UNAUTH_LOG_MAX = 1000;
+const REFUSED_LOG_MS = 60000; // one log line per status and remote address per interval
+const REFUSED_LOG_MAX = 1000;
+const PATH_LOG_MAX = 200;
 
 type Handler = (key: string, body: unknown) => { status: number; body?: unknown };
 
@@ -32,7 +33,23 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
   const { manager, store } = o;
   const streams = new Set<http.ServerResponse>();
   let sseDropped = 0;
-  const unauthLogged = new Map<string, number>(); // remote address -> last 401 log time (bounded)
+  const refusedLogged = new Map<string, number>(); // "status|remote address" -> last log time (bounded)
+  // A refused request leaves a trace: method, path without the query, status and remote address; never a header or the body.
+  const logRefused = (msg: string, status: number, req: http.IncomingMessage) => {
+    const remote = req.socket.remoteAddress ?? '';
+    const k = `${status}|${remote}`;
+    const now = Date.now();
+    if (now - (refusedLogged.get(k) ?? -Infinity) < REFUSED_LOG_MS) return;
+    refusedLogged.delete(k);
+    if (refusedLogged.size >= REFUSED_LOG_MAX) refusedLogged.delete(refusedLogged.keys().next().value as string);
+    refusedLogged.set(k, now);
+    manager.o.logger.write('warn', msg, {
+      method: req.method,
+      path: (req.url ?? '').split('?')[0]!.slice(0, PATH_LOG_MAX),
+      status,
+      remote,
+    });
+  };
 
   const send = (res: http.ServerResponse, status: number, body?: unknown, close = false) => {
     if (res.headersSent) return;
@@ -184,16 +201,9 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
       });
     }
     if (!authed) {
-      const remote = req.socket.remoteAddress ?? '';
-      const now = Date.now();
-      if (now - (unauthLogged.get(remote) ?? -Infinity) >= UNAUTH_LOG_MS) {
-        unauthLogged.delete(remote);
-        if (unauthLogged.size >= UNAUTH_LOG_MAX) unauthLogged.delete(unauthLogged.keys().next().value as string);
-        unauthLogged.set(remote, now);
-        manager.o.logger.write('warn', 'unauthorized request', { method, path: url.pathname, remote });
-      }
+      logRefused('unauthorized request', 401, req);
+      return send(res, 401, { error: 'missing or wrong bearer token' });
     }
-    if (!authed) return send(res, 401, { error: 'missing or wrong bearer token' });
     if (manager.closing) return send(res, 503, { error: 'runner is shutting down' });
     if (o.ready && !o.ready()) return send(res, 503, { error: 'runner is starting' });
 
@@ -218,6 +228,11 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
   };
 
   const listener = (req: http.IncomingMessage, res: http.ServerResponse) => {
+    // Every other 4xx (400, 404, 409, 410, 413, ...) is logged once the response is out; 401 is logged where it is decided.
+    res.on('finish', () => {
+      if (res.statusCode >= 400 && res.statusCode < 500 && res.statusCode !== 401)
+        logRefused('request refused', res.statusCode, req);
+    });
     handle(req, res).catch((e: unknown) => {
       if (e instanceof RunnerError) return send(res, e.status, { error: e.message }, e.status === 413);
       send(res, 500, { error: 'internal error' }); // details stay out of responses
