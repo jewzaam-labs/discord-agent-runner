@@ -11,14 +11,14 @@
   "scripts": {
     "start": "node src/main.ts",
     "test": "node --test \"test/**/*.test.ts\"",
-    "lint": "biome lint --error-on-warnings",
+    "lint": "oxlint --deny-warnings src test testkit",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.9",
     "@types/node": "26.6.11",
+    "oxlint": "1.95.0",
     "prettier": "3.10.1",
     "typescript": "7.0.2"
   }

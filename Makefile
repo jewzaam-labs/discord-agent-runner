@@ -29,7 +29,7 @@ format: install  ## Rewrite sources with prettier
 test-format: install  ## Check formatting
 	$(NPM) run --silent format:check
 
-test-lint: install  ## Lint with biome (warnings fail)
+test-lint: install  ## Lint with oxlint (warnings fail)
 	$(NPM) run --silent lint
 
 test-typecheck: install  ## Type check with tsc
