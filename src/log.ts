@@ -9,6 +9,9 @@ export interface LogFields {
   [k: string]: unknown;
 }
 
+export type Level = 'debug' | 'info' | 'warn' | 'error';
+const RANK: Record<Level, number> = { debug: 0, info: 1, warn: 2, error: 3 };
+
 export const MAX_BYTES = 10 * 1024 * 1024;
 /** runner.log gets only this summary of Claude stderr; the full text goes to the owner-only host log. */
 export function stderrSummary(text: string): { stderrFirst: string; stderrBytes: number } {
@@ -29,9 +32,13 @@ export class Logger {
   file: string;
   last = 0;
   quiet: boolean;
-  constructor(dir: string, quiet = false) {
-    this.file = path.join(dir, 'runner.log');
+  /** Entries below this level are neither written to the file nor echoed (--debug: 'debug', --quiet: 'warn'). */
+  level: Level;
+  /** quiet: no stderr echo at all. opts.file: log file instead of <dir>/runner.log. */
+  constructor(dir: string, quiet = false, opts: { level?: Level; file?: string } = {}) {
+    this.file = opts.file ?? path.join(dir, 'runner.log');
     this.quiet = quiet;
+    this.level = opts.level ?? 'info';
     // The newest entries hold the highest id, except that a reserved id may be written after its successors.
     // runner.log.1 is read too: a restart right after a rotation finds runner.log empty.
     for (const f of [this.file, `${this.file}.1`]) {
@@ -80,7 +87,8 @@ export class Logger {
     return ++this.last;
   }
 
-  write(level: 'info' | 'warn' | 'error', msg: string, fields: LogFields = {}, logId = this.reserve()): number {
+  write(level: Level, msg: string, fields: LogFields = {}, logId = this.reserve()): number {
+    if (RANK[level] < RANK[this.level]) return logId;
     // The reserved keys come first in the line and win: a caller field named logId, t, level or msg must not overwrite them.
     const reserved = { logId, t: new Date().toISOString(), level, msg };
     const entry = { ...reserved, ...fields, ...reserved };

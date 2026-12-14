@@ -18,7 +18,7 @@ export interface Harness {
   fakeState: string;
   claudeHome: string;
   runner: Runner;
-  api(method: string, url: string, body?: unknown, token?: string | null): Promise<{ status: number; json: any }>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  api(method: string, url: string, body?: unknown, token?: string | null): Promise<{ status: number; json: any }>;
   /** Open /v1/events (optionally since=): resolves once the stream is subscribed, with a handle: events collects the SSE data, waitFor(pred) resolves the first match. */
   sse(since?: number): Promise<Sse>;
   restart(between?: () => void): Promise<void>;

@@ -16,7 +16,7 @@ import {
 } from './host-client.ts';
 import { isSafeName, isSessionId, isSessionKey, newSessionId } from './ids.ts';
 import { stderrSummary, type Logger } from './log.ts';
-import { PathPolicy, RunnerError } from './paths.ts';
+import { type PathPolicy, RunnerError } from './paths.ts';
 import { rmQuiet } from './platform.ts';
 import { Session, type ErrorCode, type SessionDeps, type SessionRecord, type SessionView } from './session.ts';
 import type { EventStore } from './store.ts';
@@ -340,7 +340,7 @@ export class Manager {
     const failed: string[] = []; // re-added after the loop so a failed launch is not retried until the next settle
     while (this.waiting.length) {
       const s = this.sessions.get(this.waiting[0] ?? '');
-      if (!s || !s.rec.queue.length || s.live) {
+      if (!s?.rec.queue.length || s.live) {
         this.waiting.shift();
         if (s?.live && s.rec.queue.length) s.flushQueue(); // e.g. reattached with messages still queued: deliver, in order
         continue;

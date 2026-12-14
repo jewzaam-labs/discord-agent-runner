@@ -71,6 +71,32 @@ describe('auth and health', () => {
   });
 });
 
+describe('refused 4xx requests', () => {
+  test('a 404 and a 400 are each logged once per interval with status, method and path but no query or body', async () => {
+    const own = await startHarness();
+    try {
+      const logged = () =>
+        fs
+          .readFileSync(path.join(own.stateDir, 'runner.log'), 'utf8')
+          .split(String.fromCharCode(10))
+          .filter((l) => l.includes('request refused'))
+          .map((l) => JSON.parse(l));
+      for (let i = 0; i < 3; i++) await own.api('GET', '/v1/nothing?secret=q1');
+      for (let i = 0; i < 3; i++) await own.api('PUT', '/v1/sessions/bad%20key', { secretbody: 'b1' });
+      const l = logged();
+      assert.deepEqual(l.map((e) => e.status).sort(), [400, 404]);
+      assert.equal(l.find((e) => e.status === 404).path, '/v1/nothing');
+      assert.equal(l.find((e) => e.status === 404).method, 'GET');
+      assert.equal(l[0].level, 'warn');
+      assert.ok(l[0].remote);
+      const raw = fs.readFileSync(path.join(own.stateDir, 'runner.log'), 'utf8');
+      assert.ok(!raw.includes('q1') && !raw.includes('b1'));
+    } finally {
+      await own.cleanup();
+    }
+  });
+});
+
 describe('session mapping', () => {
   test('PUT creates (201) then updates (200); no process is started', async () => {
     const a = await newSession(h, 'map1');
