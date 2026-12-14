@@ -9,7 +9,7 @@ import { newSession, startHarness } from '../testkit/harness.ts';
 test('a file in the state dir is refused even when an allowed root contains it', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dar-self-'));
   const h = await startHarness({ allowedRoots: [tmp] }, { tmp });
-  const sse = h.sse();
+  const sse = await h.sse();
   try {
     assert.equal((await newSession(h, 's1')).status, 201);
     const secret = path.join(h.stateDir, 'leak.txt');

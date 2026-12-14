@@ -1,11 +1,13 @@
 // Assembles the runner: config, token, state folder, event store, manager, HTTP server.
 import fs from 'node:fs';
+import path from 'node:path';
 import type http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, loadToken, type Config } from './config.ts';
 import { Logger } from './log.ts';
 import { Manager } from './manager.ts';
 import { PathPolicy } from './paths.ts';
+import { hostsDir } from './host-client.ts';
 import { assertOwnerOnly, configDir, ensureOwnerDir, processInfo, stateDir } from './platform.ts';
 import { createRunnerServer } from './server.ts';
 import { EventStore } from './store.ts';
@@ -29,14 +31,15 @@ export interface RunnerOptions {
   quiet?: boolean;
 }
 
-const version = (): string => {
+const version = (logger: Logger): string => {
   try {
     return (
       JSON.parse(fs.readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')) as {
         version: string;
       }
     ).version;
-  } catch {
+  } catch (e) {
+    logger.write('warn', 'package.json unreadable; reporting version 0.0.0', { detail: (e as Error).message });
     return '0.0.0';
   }
 };
@@ -47,6 +50,9 @@ export async function startRunner(opts: RunnerOptions = {}): Promise<Runner> {
   // First: main.ts logs a startup refusal to runner.log only if the state folder already exists.
   // If this fails, the refusal reaches stderr only.
   await ensureOwnerDir(sdir);
+  // Host secrets and launch configs are written here, and prompt files under prompts/: owner-only before any file goes in.
+  await ensureOwnerDir(hostsDir(sdir));
+  await ensureOwnerDir(path.join(sdir, 'prompts'));
   const config = await loadConfig(cdir);
   const token = await loadToken(cdir);
   if (config.tlsKey) await assertOwnerOnly(config.tlsKey); // a readable private key defeats TLS: refuse to start
@@ -68,13 +74,23 @@ export async function startRunner(opts: RunnerOptions = {}): Promise<Runner> {
     owner: me.owner,
     claudeHome: opts.claudeHome,
   });
-  await manager.reattachAll();
-
-  const server = createRunnerServer({ config, manager, store, token, version: version() });
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(config.port, config.bindAddress, resolve);
-  });
+  // Bind the port BEFORE touching the hosts: a second runner that cannot bind must not have taken the hosts over from the
+  // running one (a host drops its previous client when a new one authenticates). Routes answer 503 until the reattach is done.
+  let ready = false;
+  const server = createRunnerServer({ config, manager, store, token, version: version(logger), ready: () => ready });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(config.port, config.bindAddress, resolve);
+    });
+    await manager.reattachAll();
+  } catch (e) {
+    server.closeAllConnections();
+    if (server.listening) server.close();
+    await manager.shutdown().catch(() => {}); // detach from whatever was attached; the hosts keep running
+    throw e;
+  }
+  ready = true;
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : config.port;
   const prune = setInterval(() => {

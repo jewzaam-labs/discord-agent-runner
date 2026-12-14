@@ -69,7 +69,7 @@ test('a delivery that fails to launch is queued and the session waits for a slot
   );
   assert.ok(m.waiting.includes('f1'));
   m.o.launch = undefined;
-  const sse = h.sse(0);
+  const sse = await h.sse(0);
   m.settled();
   await sse.waitFor((e) => e.key === 'f1' && e.type === 'assistant.text' && e.text === 'echo: hello');
   assert.equal(m.get('f1').rec.queue.length, 0);

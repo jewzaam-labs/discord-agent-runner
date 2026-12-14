@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { userMessage } from '../src/claude.ts';
 import { nonce, proof } from '../src/handshake.ts';
@@ -17,9 +18,11 @@ import {
   reattachHost,
   removeHostFiles,
   secretPath as hostFile,
+  startHost,
 } from '../src/host-client.ts';
 import { isWin, processInfo } from '../src/platform.ts';
 import { killTree } from '../src/platform.ts';
+import type { Proc } from '../src/host-client.ts';
 import { FAKE, newSession, sleep, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
 
 let h: Harness;
@@ -53,7 +56,7 @@ test('a runner restart leaves claude running; output produced meanwhile is repla
   await h.restart(); // the turn finishes while no runner is attached
   const s = await h.api('GET', '/v1/sessions/r1');
   assert.equal(s.json.live, true);
-  const sse = h.sse(0);
+  const sse = await h.sse(0);
   const fin = await sse.waitFor((e) => e.key === 'r1' && e.type === 'turn.finished');
   assert.equal(fin.result, 'success');
   await waitUntil(async () => (await h.api('GET', '/v1/sessions/r1')).json.state === 'stopped');
@@ -259,7 +262,7 @@ test('a host that is not the process we started is a crashed session', async () 
   });
   const s = await h.api('GET', '/v1/sessions/r2');
   assert.equal(s.json.live, false);
-  const sse = h.sse(0);
+  const sse = await h.sse(0);
   const err = await sse.waitFor((e) => e.key === 'r2' && e.type === 'session.error');
   assert.equal(err.code, 'crashed');
   sse.close();
@@ -436,7 +439,7 @@ test('the host keeps its replay buffer until the runner acknowledges it: a dropp
 test('an open question survives a runner restart: still shown, answerable, the turn finishes', async () => {
   await newSession(h, 'r4');
   await h.api('POST', '/v1/sessions/r4/messages', { text: 'ASK' });
-  const sse = h.sse(0);
+  const sse = await h.sse(0);
   const asked = await sse.waitFor((e) => e.key === 'r4' && e.type === 'question.asked');
   sse.close();
   const q = asked.question as { requestId: string };
@@ -449,7 +452,7 @@ test('an open question survives a runner restart: still shown, answerable, the t
     answers: { 'Which color?': 'Blue' },
   });
   assert.equal(r.status, 202);
-  const sse2 = h.sse(0);
+  const sse2 = await h.sse(0);
   const text = await sse2.waitFor((e) => e.key === 'r4' && e.type === 'assistant.text' && e.final === true);
   assert.match(String(text.text), /Blue/);
   sse2.close();
@@ -678,5 +681,119 @@ test('Linux host kill: SIGTERM to the host first, SIGKILL to its group only afte
     Object.assign(probes, real);
     killTree(pid);
     await s.gone;
+  }
+});
+
+test('Linux host kill: claude, in its own group, is SIGKILLed too while it is still the host child', async () => {
+  const s = await sleeper();
+  const real = { ...probes };
+  const sent: [number, string][] = [];
+  const claudePid = 424242;
+  let parent: number | null = s.host.pid;
+  Object.assign(probes, {
+    win: false,
+    graceMs: 300,
+    lookup: () => Promise.resolve({ startTime: s.host.startTime!, owner: s.host.owner! }),
+    signal: (pid: number, sig: string) => void sent.push([pid, sig]),
+    ppid: () => parent,
+  });
+  const pid = s.host.pid;
+  try {
+    new HostProc({ ...s.host, pipe: 'none.sock', claudePid }, 'x', 100, undefined, h.tmp).kill();
+    await waitUntil(() => sent.length >= 3);
+    assert.deepEqual(sent, [
+      [pid, 'SIGTERM'],
+      [-pid, 'SIGKILL'],
+      [-claudePid, 'SIGKILL'],
+    ]);
+    // a claude pid that is no longer the host's child (reused by a stranger) is left alone
+    sent.length = 0;
+    parent = 1;
+    new HostProc({ ...s.host, pipe: 'none.sock', claudePid }, 'x', 100, undefined, h.tmp).kill();
+    await waitUntil(() => sent.length >= 2);
+    assert.deepEqual(sent, [
+      [pid, 'SIGTERM'],
+      [-pid, 'SIGKILL'],
+    ]);
+  } finally {
+    Object.assign(probes, real);
+    killTree(pid);
+    await s.gone;
+  }
+});
+
+test('a Linux socket path over the limit is refused before anything is written', () => {
+  const real = probes.win;
+  probes.win = false;
+  const state = path.join(h.tmp, 'long-' + 'x'.repeat(100));
+  try {
+    assert.throws(
+      () => startHost({ stateDir: state, sessionId: 'sock1', file: 'x', args: [], cwd: h.tmp, env: process.env }),
+      /host socket path is \d+ bytes, over the 100-byte limit/,
+    );
+    assert.ok(!fs.existsSync(state), 'no folder, secret or config created');
+  } finally {
+    probes.win = real;
+  }
+});
+
+/** startHost with the real host; `file`/`args` are what the host runs as claude. */
+function realHost(sessionId: string, file: string, args: string[], logs: { msg: string; [k: string]: unknown }[] = []) {
+  const state = fs.mkdtempSync(path.join(h.tmp, 'sh-'));
+  return startHost({
+    stateDir: state,
+    sessionId,
+    file,
+    args,
+    cwd: os.tmpdir(),
+    env: { ...process.env, FAKE_STATE_DIR: path.join(state, 'fake') },
+    log: (msg, f) => void logs.push({ msg, ...f }),
+  });
+}
+const stopHost = async (proc: Proc) => {
+  proc.kill();
+  await waitUntil(async () => !(await processInfo(proc.host.pid)), 20000);
+};
+
+test('startHost retries a failing identity lookup and logs the cause of each failure', async () => {
+  const real = { ...probes };
+  const logs: { msg: string; [k: string]: unknown }[] = [];
+  let calls = 0;
+  probes.identityPauseMs = 5;
+  probes.lookup = (pid) => (++calls < 3 ? Promise.reject(new Error('lookup broke')) : real.lookup(pid));
+  let proc: Proc | undefined;
+  try {
+    proc = realHost('sh1', process.execPath, [FAKE, '--session-id', randomUUID()], logs);
+    await proc.ready;
+    assert.equal(calls, 3);
+    assert.ok(proc.host.startTime && proc.host.owner, 'identity recorded after the retries');
+    const failed = logs.filter((l) => l.msg === 'host identity lookup failed');
+    assert.deepEqual(
+      failed.map((l) => [l.attempt, l.detail]),
+      [
+        [1, 'lookup broke'],
+        [2, 'lookup broke'],
+      ],
+    );
+    assert.ok(!logs.some((l) => /returned nothing/.test(l.msg)));
+  } finally {
+    Object.assign(probes, real);
+    if (proc) await stopHost(proc);
+  }
+});
+
+test('the host reports claude exiting even if a grandchild keeps its stdio open', async () => {
+  const script =
+    "require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},10000)']," +
+    "{stdio:['ignore','inherit','inherit'],detached:true}).unref();process.exit(7)";
+  const proc = realHost('gc1', process.execPath, ['-e', script]);
+  try {
+    const code = await Promise.race([
+      new Promise<number>((r) => proc.once('close', r)),
+      sleep(8000).then(() => 'no exit report within 8 s'), // the grandchild lives 10 s: waiting for 'close' would miss this
+    ]);
+    assert.equal(code, 7);
+  } finally {
+    await stopHost(proc);
   }
 });

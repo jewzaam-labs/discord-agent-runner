@@ -1,5 +1,6 @@
 // Offline stand-in for `claude -p --input-format stream-json --output-format stream-json` (ported from discord-router's fake).
-// env FAKE_STATE_DIR: transcripts per session id, so --resume works across processes. spawns.log there records every spawn's flags.
+// env FAKE_STATE_DIR: transcripts per session id, so --resume works across processes. spawns.log there gets one JSON line per spawn: the --resume / --session-id tokens only, no values.
+// env FAKE_BOOM: exit 1 at start with that text on stderr ('1' means 'boom').
 // Behaviours by user text: "remember <w>" -> OK; "what word" -> the remembered word; "SLOW <ms>" -> slow, interruptible turn
 // (later messages are folded into it); "BIG <n>" -> n euro signs; "TOOLS" -> 3 API calls (per-call usage 100/200/300);
 // "ASK" -> AskUserQuestion control_request; "BG <ms>" -> a background task for that long after the turn; "FILE <path>" -> reply with

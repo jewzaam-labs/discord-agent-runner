@@ -81,7 +81,9 @@ export class Logger {
   }
 
   write(level: 'info' | 'warn' | 'error', msg: string, fields: LogFields = {}, logId = this.reserve()): number {
-    const entry = { logId, t: new Date().toISOString(), level, msg, ...fields };
+    // The reserved keys come first in the line and win: a caller field named logId, t, level or msg must not overwrite them.
+    const reserved = { logId, t: new Date().toISOString(), level, msg };
+    const entry = { ...reserved, ...fields, ...reserved };
     this.rotate();
     try {
       fs.appendFileSync(this.file, JSON.stringify(entry) + '\n', { mode: 0o600 });

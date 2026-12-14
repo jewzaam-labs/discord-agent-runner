@@ -179,3 +179,57 @@ test('at the cap a failed launch leaves the idle session live; a successful one 
   assert.ok(!idle.live, 'evicted once the new launch succeeded');
   m.killAll();
 });
+
+test('a reattach that resolves after a stop does not wire the killed host back in', async () => {
+  const t = setup();
+  const dir = t.m.o.stateDir;
+  const secret = secretPath(dir, 'sid', 'g');
+  let release!: () => void;
+  let calls = 0;
+  await withLookup(
+    // call 1 is the reattach, held open; later calls (the kill by pid of the unattached host) find the pid gone
+    () =>
+      ++calls === 1 ? new Promise((r) => (release = () => r({ startTime: 'x', owner: 'me' }))) : Promise.resolve(null),
+    async () => {
+      const done = t.m.reattachAll();
+      await waitUntil(() => calls === 1);
+      t.m.stop('k1');
+      await waitUntil(() => !fs.existsSync(secret)); // killHostByPid finished and removed the secret
+      fs.writeFileSync(secret, 's'); // so that the late reattach gets as far as a connection
+      release();
+      await done;
+      assert.equal(t.s.live, false);
+      assert.equal(t.s.rec.host, null);
+      assert.deepEqual(t.launches, []);
+      assert.ok(!t.logs.includes('reattached host'));
+    },
+  );
+});
+
+test('a failing sessions.json save is logged once until a save succeeds again', () => {
+  const t = setup();
+  const file = path.join(t.m.o.stateDir, 'sessions.json');
+  const errors = () => t.logs.filter((l) => l === 'sessions.json not saved; state is kept in memory').length;
+  fs.rmSync(file);
+  fs.mkdirSync(file); // a folder where the file belongs: the rename fails
+  t.m.save();
+  t.m.save();
+  assert.equal(errors(), 1);
+  fs.rmdirSync(file);
+  t.m.save();
+  assert.ok(fs.statSync(file).isFile());
+  fs.rmSync(file);
+  fs.mkdirSync(file);
+  t.m.save();
+  assert.equal(errors(), 2, 'logged again after a success');
+});
+
+test('a host log that cannot be written is reported once, never with the text', () => {
+  const t = setup();
+  const log = path.join(t.m.o.stateDir, 'hosts', 'sid.log');
+  fs.mkdirSync(log); // a folder where the log file belongs
+  const deps = t.s.deps;
+  deps.hostNote(t.s, 'stderr', 'SECRET-TEXT');
+  deps.hostNote(t.s, 'stderr', 'SECRET-TEXT');
+  assert.equal(t.logs.filter((l) => l === 'host log not written; detail lost').length, 1);
+});

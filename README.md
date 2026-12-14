@@ -47,7 +47,7 @@ curl -N -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8420/v1/events?since
 | `bindAddress`       | `127.0.0.1`                      | Anything else needs `tlsCert` and `tlsKey`, otherwise the runner refuses to start.                                           |
 | `tlsCert`, `tlsKey` | none                             | PEM files; serve HTTPS.                                                                                                      |
 | `allowedRoots`      | `[~/source]`                     | Folders sessions may work in and files may be sent from. Must exist.                                                         |
-| `quarantine`        | `C:\quarantine` / `~/quarantine` | Never reachable, even inside a root; a root inside one is refused.                                                           |
+| `quarantine`        | `C:\quarantine` / `~/quarantine` | Never reachable, even inside a root; a root inside one is refused. The config and state folders are always excluded as well. |
 | `cap`               | `2`                              | Live Claude processes.                                                                                                       |
 | `idleMinutes`       | `30`                             | Idle process exit.                                                                                                           |
 | `claudeCommand`     | `claude`                         | Executable (a real executable: on Windows give the path to `claude.exe`).                                                    |
@@ -58,7 +58,7 @@ curl -N -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8420/v1/events?since
 
 ## Security model
 
-- **Token.** 32 CSPRNG bytes, base64url, created on first start in `token` (Linux mode `600`; Windows: inheritance removed, one grant for the current user). The runner refuses to start if the file, the config folder or the state folder is accessible to anyone else. Compared in constant time; never in URLs, logs or events. Only `GET /v1/health` works without it and then returns nothing but `ok`.
+- **Token.** 32 CSPRNG bytes, base64url, created on first start in `token` (Linux mode `600`; Windows: inheritance removed, one grant for the current user). The runner refuses to start if the file, the config folder or the state folder is accessible to anyone else. Compared in constant time; never in URLs, logs or events. Only `GET /v1/health` works without it and then returns only `{"ok":true}` (`false` while shutting down).
 - **Transport.** Loopback by default; any other bind address requires TLS.
 - **Paths.** `cwd`, attachments and files a session asks to send are resolved with `realpath` (symlinks followed) and must be inside an allowed root and outside quarantine. A requested file outside the roots is not sent: `file.refused` carries a reason, never the path.
 - **Events never carry raw stderr.** Failures are `session.error` with a `code` and a `logRef`; the detail is in `runner.log` in the state folder (JSON lines, monotonic `logId`, `key`, `sessionId`, `seq`).

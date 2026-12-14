@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { checkBearer, defaultConfig, loadConfig, loadToken, parseConfig } from '../src/config.ts';
-import { assertOwnerOnly, configDir, isWin, parseAcl, run, stateDir } from '../src/platform.ts';
+import { assertOwnerOnly, configDir, isWin, parseAcl, run, runFailure, stateDir } from '../src/platform.ts';
 
 let tmp: string;
 before(() => {
@@ -107,4 +107,16 @@ test('tlsCert without tlsKey (or the reverse) is refused even on loopback', () =
   assert.throws(() => parseConfig({ tlsCert: 'cert-a' }), /tlsCert and tlsKey must be set together/);
   assert.throws(() => parseConfig({ tlsKey: 'key-a' }), /tlsCert and tlsKey must be set together/);
   assert.equal(parseConfig({ tlsCert: 'cert-a', tlsKey: 'key-a' }).tlsKey, 'key-a');
+});
+
+test('run() keeps stderr and tells a timeout from a failing exit', async () => {
+  const fail = await run(process.execPath, [
+    '-e',
+    'process.stderr.write("boom line" + String.fromCharCode(10) + "second"); process.exit(5)',
+  ]);
+  assert.deepEqual([fail.code, fail.timedOut], [5, false]);
+  assert.equal(runFailure(fail), 'exit 5: boom line');
+  const slow = await run(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], 300);
+  assert.equal(slow.timedOut, true);
+  assert.match(runFailure(slow), /^timed out/);
 });
