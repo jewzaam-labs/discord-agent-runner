@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildArgs, FILE_HINT } from './claude.ts';
+import { buildArgs, FILE_HINT, launchEnv } from './claude.ts';
 import { MODEL_RE, type Config } from './config.ts';
 import {
   hostLogPath,
@@ -189,7 +189,7 @@ export class Manager {
         file: config.claudeCommand,
         args,
         cwd: s.rec.cwd,
-        env: { ...process.env },
+        env: launchEnv(config, process.env),
         log: this.hostLog(s),
       });
     } catch (e) {

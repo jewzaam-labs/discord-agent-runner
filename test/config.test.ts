@@ -26,6 +26,9 @@ test('invalid values are refused with the key name', () => {
   assert.throws(() => parseConfig({ cap: 0 }), /"cap"/);
   assert.throws(() => parseConfig({ allowedRoots: ['relative'] }), /"allowedRoots"/);
   assert.throws(() => parseConfig({ claudeFlags: [1] }), /"claudeFlags"/);
+  assert.throws(() => parseConfig({ disableAutoCompact: 'yes' }), /"disableAutoCompact"/);
+  assert.equal(parseConfig({}).disableAutoCompact, false);
+  assert.equal(parseConfig({ disableAutoCompact: true }).disableAutoCompact, true);
   assert.throws(() => parseConfig({ model: 'a b' }), /"model"/);
   assert.throws(() => parseConfig({ model: '--x' }), /"model"/);
   assert.throws(() => parseConfig({ model: '.x' }), /"model"/);

@@ -42,20 +42,21 @@ curl -N -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8420/v1/events?since
 
 `config.json` in the config folder (Windows `%APPDATA%\discord-agent-runner\`, Linux `$XDG_CONFIG_HOME` or `~/.config/discord-agent-runner/`); missing keys take the default.
 
-| Key                 | Default                          | Meaning                                                                                                                      |
-| ------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `port`              | `8420`                           | TCP port (`0` picks a free one).                                                                                             |
-| `bindAddress`       | `127.0.0.1`                      | Anything else needs `tlsCert` and `tlsKey`, otherwise the runner refuses to start.                                           |
-| `tlsCert`, `tlsKey` | none                             | PEM files; serve HTTPS.                                                                                                      |
-| `allowedRoots`      | `[~/source]`                     | Folders sessions may work in and files may be sent from. Must exist.                                                         |
-| `quarantine`        | `C:\quarantine` / `~/quarantine` | Never reachable, even inside a root; a root inside one is refused. The config and state folders are always excluded as well. |
-| `cap`               | `2`                              | Live Claude processes.                                                                                                       |
-| `idleMinutes`       | `30`                             | Idle process exit.                                                                                                           |
-| `claudeCommand`     | `claude`                         | Executable (a real executable: on Windows give the path to `claude.exe`).                                                    |
-| `claudeArgsPrefix`  | `[]`                             | Arguments before the Claude flags (for a wrapper such as `node fake-claude.ts`).                                             |
-| `claudeFlags`       | `[]`                             | Extra launch flags (permission mode, `--strict-mcp-config`, ...).                                                            |
-| `model`             | `sonnet`                         | Used when `PUT` has no model.                                                                                                |
-| `sessionAccount`    | none                             | Reserved for running sessions under a separate OS account. **Not implemented**: setting it makes the runner refuse to start. |
+| Key                  | Default                          | Meaning                                                                                                                                                   |
+| -------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `port`               | `8420`                           | TCP port (`0` picks a free one).                                                                                                                          |
+| `bindAddress`        | `127.0.0.1`                      | Anything else needs `tlsCert` and `tlsKey`, otherwise the runner refuses to start.                                                                        |
+| `tlsCert`, `tlsKey`  | none                             | PEM files; serve HTTPS.                                                                                                                                   |
+| `allowedRoots`       | `[~/source]`                     | Folders sessions may work in and files may be sent from. Must exist.                                                                                      |
+| `quarantine`         | `C:\quarantine` / `~/quarantine` | Never reachable, even inside a root; a root inside one is refused. The config and state folders are always excluded as well.                              |
+| `cap`                | `2`                              | Live Claude processes.                                                                                                                                    |
+| `idleMinutes`        | `30`                             | Idle process exit.                                                                                                                                        |
+| `claudeCommand`      | `claude`                         | Executable (a real executable: on Windows give the path to `claude.exe`).                                                                                 |
+| `claudeArgsPrefix`   | `[]`                             | Arguments before the Claude flags (for a wrapper such as `node fake-claude.ts`).                                                                          |
+| `claudeFlags`        | `[]`                             | Extra launch flags (permission mode, `--strict-mcp-config`, ...).                                                                                         |
+| `model`              | `sonnet`                         | Used when `PUT` has no model.                                                                                                                             |
+| `disableAutoCompact` | `false`                          | `true` starts claude with `DISABLE_AUTO_COMPACT=1`. Set it when the hub's `autoCompactPct` is on (default 70): the hub compacts, claude must not race it. |
+| `sessionAccount`     | none                             | Reserved for running sessions under a separate OS account. **Not implemented**: setting it makes the runner refuse to start.                              |
 
 ## Security model
 

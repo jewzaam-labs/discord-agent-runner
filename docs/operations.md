@@ -29,13 +29,16 @@ Start the runner once (`npm start`); it writes `config.json` with the defaults a
   "allowedRoots": ["C:\\Users\\me\\source", "C:\\drop\\threads"],
   "claudeCommand": "C:\\Users\\me\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\\claude.exe",
   "claudeFlags": ["--strict-mcp-config"],
-  "cap": 3
+  "cap": 3,
+  "disableAutoCompact": true
 }
 ```
 
 **Warning:** do not add `--dangerously-skip-permissions` to `claudeFlags` unless you accept that it disables Claude Code permission checks for every session. An operator adds it only for unattended sessions that must run tools without prompts, in a trusted, access-restricted environment. See the Security model in the README (tool permissions).
 
 A non-loopback `bindAddress` needs `tlsCert` and `tlsKey` (PEM). `sessionAccount` is not implemented; the runner refuses to start with it set.
+
+`disableAutoCompact` pairs with the hub: the hub runs `!compact` (dump, handoff note, `/compact`) automatically when a thread reaches its `autoCompactPct` (default 70, 0 = off). Set `disableAutoCompact: true` here whenever that is on, so claude's own auto-compaction (`DISABLE_AUTO_COMPACT=1`) does not race it. It applies to sessions started afterwards.
 
 ## Token
 
