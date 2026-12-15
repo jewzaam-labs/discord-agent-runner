@@ -21,6 +21,7 @@ export interface Config {
   claudeArgsPrefix: string[];
   claudeFlags: string[];
   model: string;
+  disableAutoCompact: boolean;
   sessionAccount?: string;
 }
 
@@ -40,6 +41,7 @@ export function defaultConfig(): Config {
     claudeArgsPrefix: [],
     claudeFlags: [],
     model: 'sonnet',
+    disableAutoCompact: false,
   };
 }
 
@@ -70,6 +72,7 @@ export function parseConfig(raw: unknown): Config {
   if (!isStrings(c.claudeArgsPrefix)) bad('claudeArgsPrefix', 'an array of strings');
   if (!isStrings(c.claudeFlags)) bad('claudeFlags', 'an array of strings');
   if (typeof c.model !== 'string' || !MODEL_RE.test(c.model)) bad('model', 'a model name');
+  if (typeof c.disableAutoCompact !== 'boolean') bad('disableAutoCompact', 'true or false');
   for (const k of ['tlsCert', 'tlsKey', 'sessionAccount'] as const) {
     if (c[k] !== undefined && (typeof c[k] !== 'string' || !c[k])) bad(k, 'a non-empty string');
   }

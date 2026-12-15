@@ -6,6 +6,7 @@ import {
   buildArgs,
   contextPercent,
   extractFiles,
+  launchEnv,
   parseLine,
   parseReset,
   startErrorFor,
@@ -100,4 +101,11 @@ test('parseReset reads the reset time and zone from the usage-limit message', ()
   assert.equal(parseReset(msg, new Date('2026-12-13T04:00:00Z'))?.toISOString(), '2026-12-14T03:30:00.000Z');
   assert.equal(parseReset('hit your limit · resets 9am (Not/AZone)'), null);
   assert.equal(parseReset('no limit here'), null);
+});
+
+test('launchEnv sets DISABLE_AUTO_COMPACT only when asked', () => {
+  const base = { PATH: 'x' };
+  assert.deepEqual(launchEnv({ disableAutoCompact: false }, base), { PATH: 'x' });
+  assert.deepEqual(launchEnv({ disableAutoCompact: true }, base), { PATH: 'x', DISABLE_AUTO_COMPACT: '1' });
+  assert.deepEqual(base, { PATH: 'x' });
 });
