@@ -185,6 +185,7 @@ describe('turns', () => {
     assert.equal(text?.final, true);
     assert.equal(text?.text, 'here you go');
     assert.equal(ev.find((e) => e.type === 'assistant.file')?.path, fs.realpathSync.native(secret));
+    assert.ok(types.indexOf('assistant.file') < types.indexOf('assistant.text'), 'files come before the final text');
     const fin = ev.find((e) => e.type === 'turn.finished');
     assert.equal(fin?.result, 'success');
     assert.equal(typeof fin?.costUsd, 'number');
