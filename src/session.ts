@@ -514,13 +514,15 @@ export class Session {
 
     if (!isError && !interrupted && text) {
       const { text: body, requested } = extractFiles(text);
-      if (body) this.deps.emit(this.key, 'assistant.text', { text: body, final: true });
+      // The files go out BEFORE the final text: a client (the hub) posts the reply when it sees the final text, and must already
+      // hold this turn's files by then. After the text they arrived too late and were never attached.
       for (const p of requested.slice(0, MAX_FILES)) {
         const c = this.deps.checkFile(p);
         if (c.ok) this.deps.emit(this.key, 'assistant.file', { path: c.path });
         else this.refuseFile(c.reason);
       }
       if (requested.length > MAX_FILES) this.refuseFile(`more than ${MAX_FILES} files`);
+      if (body) this.deps.emit(this.key, 'assistant.text', { text: body, final: true });
     }
     // Any result: whether claude marks a usage-limit stop as is_error is not verified, and LIMIT_RE needs the exact reset phrase.
     const limitText = typeof e.result === 'string' ? e.result : '';
