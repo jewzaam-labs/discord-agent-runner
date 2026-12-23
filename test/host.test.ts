@@ -797,3 +797,22 @@ test('the host reports claude exiting even if a grandchild keeps its stdio open'
     await stopHost(proc);
   }
 });
+
+test('reattach logs each failed identity lookup with its attempt and cause', async () => {
+  const real = probes.lookup;
+  const host = { sessionId: 'sk', pid: 1, startTime: 'x', gen: 'g' } as unknown as Parameters<typeof reattachHost>[1];
+  const logs: { msg: string; [k: string]: unknown }[] = [];
+  try {
+    probes.lookup = () => Promise.reject(new Error('lookup broke'));
+    await assert.rejects(
+      reattachHost(h.tmp, host, 'me', (msg, fields) => void logs.push({ msg, ...fields })),
+      LookupFailed,
+    );
+    assert.deepEqual(
+      logs.map((l) => [l.msg, l.attempt, l.detail]),
+      [1, 2, 3].map((n) => ['host identity lookup failed', n, 'lookup broke']),
+    );
+  } finally {
+    probes.lookup = real;
+  }
+});

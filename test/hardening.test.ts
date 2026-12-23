@@ -157,3 +157,22 @@ test('a second runner that cannot bind its port leaves the live hosts with the f
     fs.rmSync(cfg2, { recursive: true, force: true });
   }
 });
+
+test('sessions.json: a file with skipped invalid records is backed up before the next save drops them', async () => {
+  const h = await startHarness({ cap: 1 });
+  try {
+    const file = path.join(h.stateDir, 'sessions.json');
+    await h.api('PUT', '/v1/sessions/good', { model: 'sonnet', cwd: h.root });
+    await h.restart(() => {
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      saved.sessions.push({ key: 'broken' });
+      fs.writeFileSync(file, JSON.stringify(saved));
+    });
+    await h.api('PUT', '/v1/sessions/other', { model: 'sonnet', cwd: h.root });
+    const kept = fs.readdirSync(h.stateDir).filter((f) => f.startsWith('sessions.json.skipped-'));
+    assert.equal(kept.length, 1);
+    assert.match(fs.readFileSync(path.join(h.stateDir, kept[0] ?? ''), 'utf8'), /"broken"/);
+  } finally {
+    await h.cleanup();
+  }
+});
