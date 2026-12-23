@@ -40,11 +40,14 @@ jobs:
           # Inline findings are review threads, from this and earlier reviews. One thread open = blocked, whoever left it open:
           # the author resolves a thread by fixing it, a code owner decides the rest. Nothing here resolves a thread.
           # A thread by the reviewer that is not a recognised finding blocks too (fail closed on format drift).
-          open=$(gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -F pr="$PR" -f query='
+          # Two steps, not a pipe: a failed query must fail the gate, not count as zero open threads.
+          threads=$(gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -F pr="$PR" -f query='
             query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){
-              reviewThreads(first:100,after:$endCursor){nodes{isResolved comments(first:1){nodes{author{login} body}}} pageInfo{hasNextPage endCursor}}}}}' \
-            | jq -s --arg r "$REVIEWER" '[.[].data.repository.pullRequest.reviewThreads.nodes[]
+              reviewThreads(first:100,after:$endCursor){nodes{isResolved comments(first:1){nodes{author{login} body}}} pageInfo{hasNextPage endCursor}}}}}') \
+            || { echo "::error::review thread query failed"; exit 1; }
+          open=$(printf '%s\n' "$threads" | jq -s --arg r "$REVIEWER" '[.[].data.repository.pullRequest.reviewThreads.nodes[]
                 | select(.isResolved|not) | .comments.nodes[0] | select(.author.login==$r)
-                | select((.body|test("^#### S[0-9]+:"))|not)] | length')
+                | select((.body|test("^#### S[0-9]+:"))|not)] | length') || { echo "::error::review thread count failed"; exit 1; }
+          case "$open" in ''|*[!0-9]*) echo "::error::could not count open review threads"; exit 1 ;; esac
           echo "body findings: $loose, open threads: $open"
           if [ "$((loose + open))" -gt 0 ]; then echo "::error::$((loose + open)) unresolved critical/important finding(s)"; exit 1; fi
