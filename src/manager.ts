@@ -101,13 +101,27 @@ export class Manager {
         return;
       }
       if (!Array.isArray(saved.sessions)) throw new Error('"sessions" is not an array');
+      let skipped = false;
       for (const rec of saved.sessions as unknown[]) {
         if (!isSessionRecord(rec)) {
+          skipped = true;
           const key = (rec as { key?: unknown } | null)?.key;
           logger.write('warn', 'skipping invalid session record', typeof key === 'string' ? { key } : {});
           continue;
         }
         this.sessions.set(rec.key, new Session(rec, this.deps));
+      }
+      // the next save() rewrites the file without the skipped records: keep them recoverable
+      if (skipped) {
+        const backup = `${this.file}.skipped-${Date.now()}`;
+        try {
+          fs.copyFileSync(this.file, backup);
+          logger.write('warn', 'invalid session records were skipped; original file kept', { backup });
+        } catch (e) {
+          logger.write('error', 'invalid session records were skipped; backup failed', {
+            detail: (e as Error).message,
+          });
+        }
       }
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {

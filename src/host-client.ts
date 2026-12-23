@@ -392,6 +392,11 @@ export async function reattachHost(
       info = await probes.lookup(host.pid);
       break;
     } catch (e) {
+      log?.('host identity lookup failed', {
+        hostPid: host.pid,
+        attempt: i,
+        detail: String((e as Error)?.message ?? e),
+      });
       if (i >= 3) throw new LookupFailed(String((e as Error)?.message ?? e));
     }
   }
