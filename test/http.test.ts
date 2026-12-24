@@ -259,6 +259,22 @@ describe('turns', () => {
     sse.close();
   });
 
+  test('an expired question is denied with the message; bad bodies are refused', async () => {
+    const sse = await h.sse();
+    await newSession(h, 't5e');
+    await say('t5e', 'ASK');
+    const asked = await sse.waitFor((e) => e.key === 't5e' && e.type === 'question.asked');
+    const id = (asked.question as { requestId: string }).requestId;
+    const post = (body: unknown) => h.api('POST', '/v1/sessions/t5e/answer', body);
+    assert.equal((await post({ requestId: id, expired: '' })).status, 400);
+    assert.equal((await post({ requestId: 'nope', expired: 'x' })).status, 409);
+    assert.equal((await post({ requestId: id, expired: 'The owner did not answer.' })).status, 202);
+    const cleared = await sse.waitFor((e) => e.key === 't5e' && e.type === 'question.cleared');
+    assert.equal(cleared.answered, false);
+    assert.equal((await post({ requestId: id, expired: 'again' })).status, 409);
+    sse.close();
+  });
+
   test('background tasks keep the session running after the turn', async () => {
     await newSession(h, 't6');
     await say('t6', 'BG 700');

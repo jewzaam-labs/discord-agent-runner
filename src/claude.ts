@@ -113,6 +113,13 @@ export const allowResponse = (id: string, input: unknown): string =>
     response: { subtype: 'success', request_id: id, response: { behavior: 'allow', updatedInput: input } },
   }) + '\n';
 
+/** Deny a tool request: `message` is what the model reads as the tool result. */
+export const denyResponse = (id: string, message: string): string =>
+  JSON.stringify({
+    type: 'control_response',
+    response: { subtype: 'success', request_id: id, response: { behavior: 'deny', message } },
+  }) + '\n';
+
 export const answerResponse = (id: string, questions: unknown, answers: Record<string, string>): string =>
   allowResponse(id, { questions, answers });
 

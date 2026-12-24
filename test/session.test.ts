@@ -212,6 +212,32 @@ test('an open question keeps the session running; answering clears it and writes
   );
 });
 
+test('expiring an open question denies the tool request with the message and clears the question', () => {
+  const t = setup();
+  t.s.deliver('ask');
+  t.proc().out(assistant('?'));
+  t.proc().out({
+    type: 'control_request',
+    request_id: 'q1',
+    request: {
+      subtype: 'can_use_tool',
+      tool_name: 'AskUserQuestion',
+      input: { questions: [{ question: 'A or B?', header: 'h', options: [{ label: 'A' }] }] },
+    },
+  });
+  assert.equal(t.s.expire('nope', 'x'), false);
+  assert.equal(t.s.expire('q1', 'The owner did not answer.'), true);
+  assert.equal(t.s.expire('q1', 'again'), false);
+  assert.equal(t.s.view().question, null);
+  const resp = t.proc().writes.at(-1);
+  assert.equal(resp.response.request_id, 'q1');
+  assert.deepEqual(resp.response.response, { behavior: 'deny', message: 'The owner did not answer.' });
+  assert.deepEqual(
+    t.events.find((e) => e.type === 'question.cleared'),
+    { type: 'question.cleared', requestId: 'q1', answered: false },
+  );
+});
+
 test('other tool permission requests are allowed', () => {
   const t = setup();
   t.s.deliver('x');
