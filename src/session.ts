@@ -9,6 +9,7 @@ import {
   MAX_FILES,
   allowResponse,
   answerResponse,
+  denyResponse,
   contextPercent,
   extractFiles,
   interruptRequest,
@@ -226,6 +227,16 @@ export class Session {
     this.setAsk(null);
     this.write(answerResponse(requestId, input.questions, answers));
     this.deps.emit(this.key, 'question.cleared', { requestId, answered: true });
+    this.touch();
+    return true;
+  }
+
+  /** The owner did not answer in time: deny the AskUserQuestion with `message`, which the model reads as the tool result. */
+  expire(requestId: string, message: string): boolean {
+    if (!this.asks.has(requestId) || this.question?.requestId !== requestId) return false;
+    this.setAsk(null);
+    this.write(denyResponse(requestId, message));
+    this.deps.emit(this.key, 'question.cleared', { requestId, answered: false });
     this.touch();
     return true;
   }

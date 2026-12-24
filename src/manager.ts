@@ -516,6 +516,12 @@ export class Manager {
   answer(key: string, body: unknown): void {
     const s = this.get(key);
     const b = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>;
+    if (b.expired !== undefined) {
+      if (typeof b.requestId !== 'string' || typeof b.expired !== 'string' || !b.expired || b.expired.length > 2000)
+        throw new RunnerError(400, 'requestId and expired (non-empty text, at most 2000 chars) are required');
+      if (!s.expire(b.requestId, b.expired)) throw new RunnerError(409, 'no such open question');
+      return;
+    }
     const a = b.answers;
     if (
       typeof b.requestId !== 'string' ||
