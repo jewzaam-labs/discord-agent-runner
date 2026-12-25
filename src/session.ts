@@ -86,6 +86,8 @@ export interface SessionDeps {
   /** Entry in the local log (info unless a level is given). */
   log(msg: string, fields: Record<string, unknown>, level?: 'info' | 'warn'): void;
   idleMs: number;
+  /** How long a finished background task keeps its session from being evicted, for the report turn the CLI starts. Default 60000. */
+  settleMs?: number;
 }
 
 const tail = (s: string, n: number) => s.slice(-n);
@@ -96,6 +98,10 @@ export class Session {
   proc: Proc | null = null;
   turn = false; // a turn is in progress
   bg = 0;
+  // A background task just ended: the CLI queues its report and starts a turn of its own, but sends nothing until the model answers,
+  // so for that gap the session looks idle (evicting it then kills the process before it reads the report).
+  settling = false; // not part of state: a finished task must not show as running
+  private settleTimer: NodeJS.Timeout | undefined;
   asks = new Map<string, Msg>(); // open AskUserQuestion inputs by request id
   question: Question | null = null;
   lastActivityAt: string | null;
@@ -131,6 +137,11 @@ export class Session {
   get state(): SessionState {
     if (this.turn || this.bg > 0 || this.question) return 'running';
     return this.rec.queue.length && !this.live ? 'pending' : 'stopped';
+  }
+
+  /** Idle and nothing about to start: the only sessions a slot may be taken from. */
+  get evictable(): boolean {
+    return this.live && this.state === 'stopped' && !this.settling;
   }
 
   view(): SessionView {
@@ -328,6 +339,7 @@ export class Session {
     this.setAsk(null);
     this.turn = false;
     this.bg = 0;
+    this.endSettle();
     this.interrupting = false;
     this.pending = [];
     this.held = null;
@@ -363,6 +375,7 @@ export class Session {
     this.stderrLogged = false;
     this.unparsed = 0;
     this.bg = 0;
+    this.endSettle();
     this.procCost = this.rec.procCost = 0;
     this.lines = new LineSplitter();
     proc.on('out', (d: string) => {
@@ -443,6 +456,11 @@ export class Session {
     this.activity();
     const top = !e.parent_tool_use_id;
     if (e.type === 'assistant' && top) {
+      if (!this.turn) {
+        this.turn = true; // a turn the CLI started itself (a background task's report): not evictable until its result
+        this.endSettle();
+        this.touch();
+      }
       if (e.message?.usage) {
         this.lastUsage = e.message.usage; // sub-agent calls have their own window
         this.lastModel = e.message.model ?? null;
@@ -454,10 +472,17 @@ export class Session {
         }
       }
     } else if (e.type === 'system' && e.subtype === 'background_tasks_changed') {
-      this.bg = Array.isArray(e.tasks) ? e.tasks.length : 0; // background Bash/sub-agents outlive the turn
+      const was = this.bg;
+      // Background Bash/sub-agents outlive the turn. The CLI says hosts need not count ambient watchers (they would pin the session
+      // forever) nor off_host tasks (their work is not in this process).
+      this.bg = Array.isArray(e.tasks) ? e.tasks.filter((t: Msg) => !t?.ambient && !t?.off_host).length : 0;
+      if (this.bg < was) this.startSettle();
       if (!this.bg) this.armIdle();
       this.touch();
       if (!this.bg) this.deps.settled();
+    } else if (e.type === 'system' && e.subtype === 'task_notification') {
+      this.startSettle(); // sent before the task leaves background_tasks_changed; also covers a task that was never counted
+      this.touch();
     } else if (e.type === 'result') {
       this.result(e);
     } else if (e.type === 'control_request' && e.request?.subtype === 'can_use_tool') {
@@ -522,6 +547,7 @@ export class Session {
     this.setAsk(null);
     if (!isError && !interrupted) this.rec.started = true; // only a finished turn is certainly persisted
     this.turn = false;
+    this.endSettle();
 
     if (!isError && !interrupted && text) {
       const { text: body, requested } = extractFiles(text);
@@ -557,11 +583,31 @@ export class Session {
     this.deps.emit(this.key, 'file.refused', { reason });
   }
 
+  private startSettle() {
+    if (!this.proc) return;
+    this.settling = true;
+    clearTimeout(this.settleTimer);
+    // shortcut: a fixed window, not a signal: the CLI emits nothing when it dequeues the report, so a model slower than this to start
+    // answering can still be evicted; upgrade when the CLI sends an event for it.
+    this.settleTimer = setTimeout(() => {
+      this.settling = false;
+      this.armIdle();
+      this.touch();
+      this.deps.settled();
+    }, this.deps.settleMs ?? 60000);
+    this.settleTimer.unref();
+  }
+
+  private endSettle() {
+    clearTimeout(this.settleTimer);
+    this.settling = false;
+  }
+
   private armIdle() {
     clearTimeout(this.idleTimer);
-    if (!this.proc || this.turn || this.bg || this.question) return;
+    if (!this.proc || this.turn || this.bg || this.settling || this.question) return;
     this.idleTimer = setTimeout(() => {
-      if (this.state === 'running') return;
+      if (this.state === 'running' || this.settling) return;
       this.log('idle teardown');
       this.teardown(false);
       this.touch();
