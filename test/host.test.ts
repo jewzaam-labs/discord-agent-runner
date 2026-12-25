@@ -52,6 +52,10 @@ test('a runner restart leaves claude running; output produced meanwhile is repla
   await h.api('POST', '/v1/sessions/r1/messages', { text: 'SLOW 1500' });
   await waitUntil(async () => (await h.api('GET', '/v1/sessions/r1')).json.state === 'running');
   await waitUntil(() => spawnCount() > 0);
+  // The runner holds the message until its handshake with the host completes, and a restart before that drops it. Claude persists the
+  // session when it receives the message (the fake does the same), so this is the proof the host has it.
+  const sessionFile = path.join(h.fakeState, `${saved().find((x) => x.key === 'r1')!.sessionId}.json`);
+  await waitUntil(() => fs.existsSync(sessionFile));
   const before = spawnCount();
   await h.restart(); // the turn finishes while no runner is attached
   const s = await h.api('GET', '/v1/sessions/r1');
