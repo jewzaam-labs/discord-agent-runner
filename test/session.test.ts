@@ -25,7 +25,7 @@ class FakeProc extends EventEmitter implements Proc {
   }
 }
 
-function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
+function setup(over: Partial<SessionRecord> = {}, idleMs = 60000, settleMs = 60000) {
   const events: { type: string; [k: string]: unknown }[] = [];
   const procs: FakeProc[] = [];
   const launches: boolean[] = [];
@@ -56,6 +56,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000) {
     save: () => void saves.push(rec.queue.length),
     log: (msg, fields, level) => void logs.push({ msg, level, ...fields }),
     idleMs,
+    settleMs,
   };
   const rec: SessionRecord = {
     key: 'k',
@@ -278,6 +279,57 @@ test('background tasks keep the session running after the turn', () => {
   assert.equal(t.s.view().background, 2);
   t.proc().out({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
   assert.equal(t.s.state, 'stopped');
+});
+
+const bgTasks = (...tasks: object[]) => ({ type: 'system', subtype: 'background_tasks_changed', tasks });
+
+test('a session with background tasks is not evictable; counts skip ambient and off_host tasks; ending them makes it evictable again', async () => {
+  const t = setup({}, 60000, 20);
+  t.s.deliver('x');
+  t.proc().out(result());
+  assert.equal(t.s.evictable, true);
+  t.proc().out(bgTasks({ task_id: 'a', task_type: 'local_agent' }, { task_id: 'b', task_type: 'local_bash' }));
+  assert.equal(t.s.view().background, 2);
+  assert.equal(t.s.evictable, false);
+  t.proc().out(bgTasks({ task_id: 'b' }, { task_id: 'w', ambient: true }, { task_id: 'o', off_host: true }));
+  assert.equal(t.s.view().background, 1, 'ambient and off_host tasks are not activity');
+  t.proc().out(bgTasks({ task_id: 'w', ambient: true }));
+  assert.equal(t.s.view().background, 0);
+  assert.equal(t.s.state, 'stopped');
+  assert.equal(t.s.evictable, false, 'the report turn of the finished task is about to start');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(t.s.evictable, true);
+});
+
+test('a task_notification keeps the session from eviction and idle teardown until the report turn ends', async () => {
+  const t = setup({ started: true }, 10, 40);
+  t.s.deliver('x');
+  t.proc().out(result());
+  t.proc().out({ type: 'system', subtype: 'task_notification', task_id: 'a', status: 'completed' });
+  assert.equal(t.s.evictable, false);
+  await new Promise((r) => setTimeout(r, 25)); // idleMs passed
+  assert.ok(t.s.live, 'no idle teardown inside the window');
+  t.proc().out(assistant('report')); // the CLI starts its own turn
+  assert.equal(t.s.state, 'running');
+  assert.equal(t.s.evictable, false);
+  t.proc().out(result());
+  assert.equal(t.s.state, 'stopped');
+  assert.equal(t.s.evictable, true);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(!t.s.live, 'idle teardown once nothing is pending');
+});
+
+test('background tasks replayed by a reattach protect the session; the window does not outlive the process', () => {
+  const t = setup({}, 60000, 20);
+  const p = new FakeProc();
+  t.s.attach(p);
+  p.emit('hello', { busy: false, pid: 9, claudePid: 10, bg: JSON.stringify(bgTasks({ task_id: 'a' })) });
+  assert.equal(t.s.view().background, 1);
+  assert.equal(t.s.evictable, false);
+  p.out(bgTasks());
+  assert.equal(t.s.evictable, false);
+  t.s.stop();
+  assert.equal(t.s.settling, false);
 });
 
 test('queued messages make the session pending until it has a process', () => {

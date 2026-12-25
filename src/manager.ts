@@ -337,14 +337,13 @@ export class Manager {
     if (this.liveCount < this.o.config.cap) return true;
     let victim: Session | undefined;
     for (const s of this.sessions.values()) {
-      if (s.live && s.state === 'stopped' && (!victim || (s.lastActivityAt ?? '') < (victim.lastActivityAt ?? '')))
-        victim = s;
+      if (s.evictable && (!victim || (s.lastActivityAt ?? '') < (victim.lastActivityAt ?? ''))) victim = s;
     }
     return victim ?? false;
   }
 
   private evictFor(s: Session, slot: Session | boolean): void {
-    if (typeof slot === 'object' && s.live && slot.live && slot.state === 'stopped') slot.evict();
+    if (typeof slot === 'object' && s.live && slot.evictable) slot.evict();
   }
 
   /** A slot may be free: start waiting sessions in arrival order. Also sweeps secrets of sessions without a host. */

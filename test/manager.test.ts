@@ -180,6 +180,50 @@ test('at the cap a failed launch leaves the idle session live; a successful one 
   m.killAll();
 });
 
+test('at the cap a session with background work is never the eviction victim', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dar-mgr-'));
+  const rec = (key: string) => ({
+    key,
+    sessionId: key,
+    model: 'sonnet',
+    cwd: dir,
+    appendSystemPrompt: '',
+    started: false,
+    queue: [],
+  });
+  fs.writeFileSync(
+    path.join(dir, 'sessions.json'),
+    JSON.stringify({ version: 1, sessions: [rec('busy'), rec('idle'), rec('new')] }),
+  );
+  fs.mkdirSync(path.join(dir, 'hosts'));
+  const procs: FakeProc[] = [];
+  const m = new Manager({
+    config: { cap: 2, idleMinutes: 1 },
+    store: { append: () => ({ seq: 1 }) },
+    logger: { write: () => 1, reserve: () => 1 },
+    policy: { canonical: (p: string) => p },
+    stateDir: dir,
+    owner: 'me',
+    launch: () => {
+      const p = new FakeProc();
+      procs.push(p);
+      return p as unknown as Proc;
+    },
+  } as unknown as ConstructorParameters<typeof Manager>[0]);
+  const result = { type: 'result', subtype: 'success', is_error: false, result: '' };
+  const send = (p: FakeProc, o: object) => p.emit('out', JSON.stringify(o) + '\n');
+  m.message('busy', { text: 'a' }); // the least recently active
+  m.message('idle', { text: 'b' });
+  send(procs[0]!, result);
+  send(procs[0]!, { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 't' }] });
+  send(procs[1]!, result); // newer activity than busy
+  m.message('new', { text: 'c' });
+  assert.ok(m.get('busy').live, 'background work keeps its session');
+  assert.ok(!m.get('idle').live, 'the idle session is the victim');
+  send(procs[0]!, { type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+  m.killAll();
+});
+
 test('a reattach that resolves after a stop does not wire the killed host back in', async () => {
   const t = setup();
   const dir = t.m.o.stateDir;
