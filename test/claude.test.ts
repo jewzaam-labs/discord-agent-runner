@@ -109,3 +109,8 @@ test('launchEnv sets DISABLE_AUTO_COMPACT only when asked', () => {
   assert.deepEqual(launchEnv({ disableAutoCompact: true }, base), { PATH: 'x', DISABLE_AUTO_COMPACT: '1' });
   assert.deepEqual(base, { PATH: 'x' });
 });
+
+test('launchEnv exports HUB_THREAD_ID for the thread the session serves', () => {
+  assert.deepEqual(launchEnv({ disableAutoCompact: false }, { PATH: 'x' }, '123'), { PATH: 'x', HUB_THREAD_ID: '123' });
+  assert.equal(launchEnv({ disableAutoCompact: false }, {}).HUB_THREAD_ID, undefined);
+});

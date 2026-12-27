@@ -197,7 +197,15 @@ export const FILE_HINT =
   `File sharing: to send the user a file or screenshot, put a line \`[[file:<absolute path>]]\` in your final reply (one line per file, at most ${MAX_FILES}). ` +
   'The line is removed from the message and the file is delivered if it lies inside the folders this runner allows.';
 
-/** Environment for a claude process. disableAutoCompact: the hub compacts instead (its autoCompactPct), so claude's own must not race it. */
-export function launchEnv(c: { disableAutoCompact: boolean }, base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return { ...base, ...(c.disableAutoCompact ? { DISABLE_AUTO_COMPACT: '1' } : {}) };
+/** Environment for a claude process. threadId: the hub session key (= the Discord thread id); exported as HUB_THREAD_ID so child processes can name their thread. disableAutoCompact: the hub compacts instead (its autoCompactPct), so claude's own must not race it. */
+export function launchEnv(
+  c: { disableAutoCompact: boolean },
+  base: NodeJS.ProcessEnv,
+  threadId?: string,
+): NodeJS.ProcessEnv {
+  return {
+    ...base,
+    ...(c.disableAutoCompact ? { DISABLE_AUTO_COMPACT: '1' } : {}),
+    ...(threadId ? { HUB_THREAD_ID: threadId } : {}),
+  };
 }
