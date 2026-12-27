@@ -203,7 +203,7 @@ export class Manager {
         file: config.claudeCommand,
         args,
         cwd: s.rec.cwd,
-        env: launchEnv(config, process.env),
+        env: launchEnv(config, process.env, s.key),
         log: this.hostLog(s),
       });
     } catch (e) {
