@@ -80,6 +80,7 @@ export class Manager {
       save: () => this.save(),
       log: (msg, fields, level = 'info') => void o.logger.write(level, msg, fields),
       idleMs: o.config.idleMinutes * 60 * 1000,
+      foregroundLimitMs: o.config.foregroundLimitSec * 1000,
     };
     this.load();
     for (const s of this.sessions.values()) if (s.rec.queue.length) this.waiting.push(s.key);

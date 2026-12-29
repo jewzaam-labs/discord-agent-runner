@@ -1,7 +1,7 @@
 // The session state machine against a scripted Proc (no processes involved).
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import type { Proc } from '../src/host-client.ts';
 import { Session, type ErrorCode, type SessionDeps, type SessionRecord } from '../src/session.ts';
 
@@ -25,7 +25,7 @@ class FakeProc extends EventEmitter implements Proc {
   }
 }
 
-function setup(over: Partial<SessionRecord> = {}, idleMs = 60000, settleMs = 60000) {
+function setup(over: Partial<SessionRecord> = {}, idleMs = 60000, settleMs = 60000, foregroundLimitMs = 0) {
   const events: { type: string; [k: string]: unknown }[] = [];
   const procs: FakeProc[] = [];
   const launches: boolean[] = [];
@@ -57,6 +57,7 @@ function setup(over: Partial<SessionRecord> = {}, idleMs = 60000, settleMs = 600
     log: (msg, fields, level) => void logs.push({ msg, level, ...fields }),
     idleMs,
     settleMs,
+    foregroundLimitMs,
   };
   const rec: SessionRecord = {
     key: 'k',
@@ -766,4 +767,95 @@ test('claude output lines that are not JSON objects are counted per turn and log
   assert.ok(!JSON.stringify(t.logs).includes('PROMPT-TEXT'));
   t.proc().out(result());
   assert.equal(t.logs.filter((x) => x.msg.startsWith('claude output lines')).length, 1, 'nothing new, nothing logged');
+});
+
+// ---- foreground cap
+
+const toolUse = (id: string, name: string, input: object = {}, parent?: string) => ({
+  type: 'assistant',
+  ...(parent ? { parent_tool_use_id: parent } : {}),
+  message: { model: 'm', content: [{ type: 'tool_use', id, name, input }], usage: { input_tokens: 1 } },
+});
+const toolResult = (id: string) => ({
+  type: 'user',
+  message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] },
+});
+const capped = (limit = 120000) => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const t = setup({}, 60000, 60000, limit);
+  t.s.deliver('go');
+  return t;
+};
+const interrupts = (t: ReturnType<typeof setup>) => t.proc().writes.filter((w) => w.request?.subtype === 'interrupt');
+
+test('foreground cap: a foreground Bash over the limit is interrupted once, then an automatic note starts a new turn', () => {
+  const t = capped();
+  try {
+    t.proc().out(toolUse('a', 'Bash', { command: 'sleep 999' }));
+    mock.timers.tick(119999);
+    assert.equal(interrupts(t).length, 0);
+    mock.timers.tick(1);
+    mock.timers.tick(500000);
+    assert.equal(interrupts(t).length, 1);
+    assert.deepEqual(
+      t.events.find((e) => e.type === 'foreground.interrupted'),
+      { type: 'foreground.interrupted', tool: 'Bash', seconds: 120 },
+    );
+    assert.equal(
+      t.proc().writes.filter((w) => w.type === 'user').length,
+      1,
+      'the note waits for the interrupted result',
+    );
+    t.proc().out(result({ subtype: 'error_during_execution', is_error: true, result: '', usage: {} }));
+    const note = t.proc().writes.at(-1);
+    assert.match(
+      note.message.content,
+      /^\[runner\] Foreground limit: Bash ran in the foreground for 120 s and was interrupted\. .*run_in_background: true/,
+    );
+    assert.equal(t.events.find((e) => e.type === 'turn.finished')?.result, 'interrupted');
+    assert.equal(t.events.filter((e) => e.type === 'message.accepted').length, 1, 'the note is not owner input');
+    assert.equal(t.s.rec.lastUserMessageAt, null);
+    assert.equal(t.s.turn, true);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('foreground cap: background calls, subagent calls, other tools and calls answered in time do not trigger', () => {
+  const t = capped();
+  try {
+    t.proc().out(toolUse('a', 'Bash', { command: 'x', run_in_background: true }));
+    t.proc().out(toolUse('b', 'Bash', { command: 'x' }, 'parentAgent'));
+    t.proc().out(toolUse('c', 'Read', { file_path: 'x' }));
+    t.proc().out(toolUse('d', 'Bash', { command: 'x' }));
+    mock.timers.tick(60000);
+    t.proc().out(toolResult('d'));
+    mock.timers.tick(600000);
+    assert.equal(interrupts(t).length, 0);
+    assert.equal(
+      t.events.some((e) => e.type === 'foreground.interrupted'),
+      false,
+    );
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('foreground cap: a foreground Agent counts; 0 disables the cap', () => {
+  const on = capped();
+  try {
+    on.proc().out(toolUse('a', 'Agent', { prompt: 'x' }));
+    mock.timers.tick(120000);
+    assert.equal(interrupts(on).length, 1);
+  } finally {
+    mock.timers.reset();
+  }
+  const off = capped(0);
+  try {
+    off.proc().out(toolUse('a', 'Bash', { command: 'x' }));
+    mock.timers.tick(10_000_000);
+    assert.equal(interrupts(off).length, 0);
+  } finally {
+    mock.timers.reset();
+  }
 });

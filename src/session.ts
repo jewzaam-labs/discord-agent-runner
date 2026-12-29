@@ -88,7 +88,11 @@ export interface SessionDeps {
   idleMs: number;
   /** How long a finished background task keeps its session from being evicted, for the report turn the CLI starts. Default 60000. */
   settleMs?: number;
+  /** A main-agent foreground tool call outstanding longer than this is interrupted. Unset or 0: no cap. */
+  foregroundLimitMs?: number;
 }
+
+const FOREGROUND_TOOLS = new Set(['Bash', 'PowerShell', 'Agent', 'Task']);
 
 const tail = (s: string, n: number) => s.slice(-n);
 
@@ -120,6 +124,8 @@ export class Session {
   private lastModel: string | null = null;
   private held: string | null = null; // latest assistant text of the turn, not yet known to be the final one
   private procCost = 0;
+  private fg = new Map<string, { tool: string; timer: NodeJS.Timeout }>(); // outstanding main-agent foreground calls by tool_use id
+  private capNote: string | null = null; // sent as an automatic message once the interrupted turn's result arrives
 
   constructor(rec: SessionRecord, deps: SessionDeps) {
     this.rec = rec;
@@ -341,6 +347,8 @@ export class Session {
     this.bg = 0;
     this.endSettle();
     this.interrupting = false;
+    this.clearFg();
+    this.capNote = null;
     this.pending = [];
     this.held = null;
     // An unattached host (its reattach failed) has no Proc: kill it by pid, never just forget it.
@@ -471,6 +479,14 @@ export class Session {
           this.held = b.text;
         }
       }
+      for (const b of Array.isArray(e.message?.content) ? e.message.content : []) {
+        if (b?.type === 'tool_use' && FOREGROUND_TOOLS.has(b.name) && b.input?.run_in_background !== true)
+          this.watchFg(String(b.id), b.name);
+      }
+    } else if (e.type === 'user' && top) {
+      for (const b of Array.isArray(e.message?.content) ? e.message.content : []) {
+        if (b?.type === 'tool_result') this.unwatchFg(String(b.tool_use_id));
+      }
     } else if (e.type === 'system' && e.subtype === 'background_tasks_changed') {
       const was = this.bg;
       // Background Bash/sub-agents outlive the turn. The CLI says hosts need not count ambient watchers (they would pin the session
@@ -526,6 +542,7 @@ export class Session {
       if (detail) this.deps.hostNote(this, 'turn error', detail);
     }
     this.interrupting = false;
+    this.clearFg();
     this.pending = [];
     const mus: Msg = e.modelUsage ?? {};
     const name = this.lastModel && mus[this.lastModel] ? this.lastModel : Object.keys(mus)[0];
@@ -572,9 +589,47 @@ export class Session {
       costUsd,
       ...(this.rec.contextPercent !== null ? { contextPercent: this.rec.contextPercent } : {}),
     });
+    this.sendCapNote();
     this.armIdle();
     this.touch();
     this.deps.settled();
+  }
+
+  private watchFg(id: string, tool: string) {
+    const ms = this.deps.foregroundLimitMs;
+    if (!ms || this.fg.has(id)) return;
+    const timer = setTimeout(() => this.foregroundExpired(id, tool, ms), ms);
+    timer.unref();
+    this.fg.set(id, { tool, timer });
+  }
+
+  private unwatchFg(id: string) {
+    clearTimeout(this.fg.get(id)?.timer);
+    this.fg.delete(id);
+  }
+
+  private clearFg() {
+    for (const id of [...this.fg.keys()]) this.unwatchFg(id);
+  }
+
+  /** The hard backstop for long foreground work: the owner cannot reach the thread while it runs. */
+  private foregroundExpired(id: string, tool: string, ms: number) {
+    this.unwatchFg(id);
+    if (!this.interrupt()) return;
+    const seconds = Math.round(ms / 1000);
+    this.capNote = `[runner] Foreground limit: ${tool} ran in the foreground for ${seconds} s and was interrupted. Re-run long work with run_in_background: true (Bash/PowerShell) or as a background Agent, then continue or end your turn.`;
+    this.log('foreground limit reached, turn interrupted', { tool, seconds }, 'warn');
+    this.deps.emit(this.key, 'foreground.interrupted', { tool, seconds });
+  }
+
+  /** Automatic input: not an owner message, so no message.accepted and lastUserMessageAt stays. Starts a new turn after the interrupted one. */
+  private sendCapNote() {
+    const text = this.capNote;
+    this.capNote = null;
+    if (!text || !this.proc) return;
+    this.turn = true;
+    this.pending.push(text);
+    this.write(userMessage(text));
   }
 
   /** A file the model asked to send was refused: an event for the client and a log entry (never the path) for the operator. */
