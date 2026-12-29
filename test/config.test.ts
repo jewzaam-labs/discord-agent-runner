@@ -17,6 +17,7 @@ test('defaults: loopback, cap 2, 30 minutes', () => {
   assert.equal(c.bindAddress, '127.0.0.1');
   assert.equal(c.cap, 2);
   assert.equal(c.idleMinutes, 30);
+  assert.equal(c.foregroundLimitSec, 120);
   assert.equal(c.claudeCommand, 'claude');
 });
 
@@ -34,6 +35,8 @@ test('invalid values are refused with the key name', () => {
   assert.throws(() => parseConfig({ model: '.x' }), /"model"/);
   assert.equal(parseConfig({ model: 'claude-opus-4.5[1m]' }).model, 'claude-opus-4.5[1m]');
   assert.throws(() => parseConfig({ idleMinutes: 0 }), /"idleMinutes"/);
+  assert.throws(() => parseConfig({ foregroundLimitSec: -1 }), /"foregroundLimitSec"/);
+  assert.equal(parseConfig({ foregroundLimitSec: 0 }).foregroundLimitSec, 0);
   assert.throws(() => parseConfig({ idleMinutes: 35792 }), /"idleMinutes"/);
   assert.equal(parseConfig({ idleMinutes: 35791 }).idleMinutes, 35791);
 });

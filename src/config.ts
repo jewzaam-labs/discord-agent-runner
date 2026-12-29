@@ -17,6 +17,7 @@ export interface Config {
   quarantine: string[];
   cap: number;
   idleMinutes: number;
+  foregroundLimitSec: number;
   claudeCommand: string;
   claudeArgsPrefix: string[];
   claudeFlags: string[];
@@ -37,6 +38,7 @@ export function defaultConfig(): Config {
     quarantine: [isWin ? 'C:\\quarantine' : path.join(os.homedir(), 'quarantine')],
     cap: 2,
     idleMinutes: 30,
+    foregroundLimitSec: 120,
     claudeCommand: 'claude',
     claudeArgsPrefix: [],
     claudeFlags: [],
@@ -68,6 +70,8 @@ export function parseConfig(raw: unknown): Config {
   // The idle timer is a setTimeout, which overflows above 2^31-1 ms.
   if (typeof c.idleMinutes !== 'number' || !(c.idleMinutes > 0) || c.idleMinutes * 60000 > 2147483647)
     bad('idleMinutes', 'a positive number of at most 35791 minutes');
+  if (!Number.isInteger(c.foregroundLimitSec) || c.foregroundLimitSec < 0 || c.foregroundLimitSec > 2147483)
+    bad('foregroundLimitSec', 'an integer 0-2147483 (0 disables the cap)');
   if (typeof c.claudeCommand !== 'string' || !c.claudeCommand) bad('claudeCommand', 'a non-empty string');
   if (!isStrings(c.claudeArgsPrefix)) bad('claudeArgsPrefix', 'an array of strings');
   if (!isStrings(c.claudeFlags)) bad('claudeFlags', 'an array of strings');
