@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildArgs, FILE_HINT, launchEnv } from './claude.ts';
+import { deleteSandbox, remotePromptFile, startSandbox } from './sandbox.ts';
 import { MODEL_RE, type Config } from './config.ts';
 import {
   hostLogPath,
@@ -180,6 +181,27 @@ export class Manager {
     s.rec.cwd = this.o.policy.canonical(s.rec.cwd, 'dir');
     if (this.o.launch) return this.o.launch(s, resume);
     const { config, stateDir } = this.o;
+    if (config.backend === 'openshell' && config.openshell) {
+      const prompt = this.promptText(s);
+      this.o.logger.write('info', 'starting claude in a sandbox', { key: s.key, sessionId: s.rec.sessionId, resume });
+      return startSandbox({
+        config: config.openshell,
+        sessionId: s.rec.sessionId,
+        file: config.claudeCommand,
+        args: buildArgs({
+          prefix: config.claudeArgsPrefix,
+          flags: config.claudeFlags,
+          model: s.rec.model,
+          sessionId: s.rec.sessionId,
+          resume,
+          promptFile: remotePromptFile(s.rec.sessionId),
+        }),
+        cwd: s.rec.cwd,
+        env: launchEnv(config, {}, s.key) as Record<string, string>,
+        prompt,
+        log: this.hostLog(s),
+      });
+    }
     const dir = path.join(stateDir, 'prompts');
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const promptFile = this.promptFile(s.rec.sessionId);
@@ -215,6 +237,10 @@ export class Manager {
     proc.once('err', rm);
     proc.once('close', rm);
     return proc;
+  }
+
+  private promptText(s: Session): string {
+    return [s.rec.appendSystemPrompt, FILE_HINT].filter(Boolean).join('\n\n');
   }
 
   private promptFile(sessionId: string): string {
@@ -553,6 +579,8 @@ export class Manager {
     this.waiting = this.waiting.filter((k) => k !== key);
     this.save(); // first: a file that cannot be removed must not bring the session back after a restart
     const log = this.hostLog(s);
+    if (this.o.config.backend === 'openshell' && this.o.config.openshell)
+      void deleteSandbox(this.o.config.openshell, s.rec.sessionId, log);
     removeHostFiles(this.o.stateDir, s.rec.sessionId, undefined, log);
     for (const f of [this.promptFile(s.rec.sessionId), hostLogPath(this.o.stateDir, s.rec.sessionId)])
       rmQuiet(f, (m) => log(m, {}));

@@ -40,6 +40,10 @@ export interface Proc extends EventEmitter {
   detach(): void;
 }
 
+/** A session of the openshell backend has no host process: its record names a sandbox, so a pid lookup or kill must skip it. */
+export const SANDBOX_PIPE = 'openshell:';
+export const isSandboxHost = (h: HostRecord): boolean => (h.pipe ?? '').startsWith(SANDBOX_PIPE);
+
 const HOST_SCRIPT = fileURLToPath(new URL('./host.ts', import.meta.url));
 export const hostsDir = (state: string) => path.join(state, 'hosts');
 export const hostLogPath = (state: string, sessionId: string) => path.join(hostsDir(state), `${sessionId}.log`);
@@ -224,6 +228,7 @@ export async function killHostByPid(
   log?: HostLog,
   ready?: Promise<void>,
 ): Promise<void> {
+  if (isSandboxHost(host)) return; // its claude is killed through the CLI by SandboxProc; nothing to find by pid
   const secret = stateDir ? secretPath(stateDir, host.sessionId, host.gen) : null;
   if (secret) killing.add(secret); // stays set unless the host is confirmed gone
   await ready?.catch(() => {});
@@ -386,6 +391,7 @@ export async function reattachHost(
   me: string,
   log?: HostLog,
 ): Promise<Proc | null> {
+  if (isSandboxHost(host)) return null; // the CLI stream died with the runner; the next message resumes the session
   let info: Awaited<ReturnType<typeof probes.lookup>> = null;
   for (let i = 1; ; i++) {
     try {
