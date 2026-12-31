@@ -5,21 +5,12 @@ name: image
 on:
   push:
     branches: [main]
-    paths: [Containerfile, .dockerignore, package.json, package-lock.json, 'src/**', 'scripts/**']
+    paths: [Containerfile, .dockerignore, package.json, package-lock.json, 'src/**']
   merge_group:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      [
-        Containerfile,
-        .dockerignore,
-        package.json,
-        package-lock.json,
-        'src/**',
-        'scripts/**',
-        .github/workflows/image.yml,
-      ]
+    paths: [Containerfile, .dockerignore, package.json, package-lock.json, 'src/**', .github/workflows/image.yml]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -82,7 +73,7 @@ jobs:
     with:
       image: ghcr.io/jewzaam-labs/discord-agent-runner
       digest: ${{ needs.publish.outputs.digest }}
-      files: gitops/apps/discord-agent-runner/configmap-config.yaml
+      files: gitops/apps/discord-agent-runner/configmap-config.yaml gitops/apps/discord-agent-runner/deployment.yaml
       scope: discord-agent-runner
       client-id: ${{ vars.IMAGE_BUMP_CLIENT_ID }}
     secrets:
