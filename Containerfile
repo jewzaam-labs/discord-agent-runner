@@ -25,7 +25,7 @@ RUN curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/openshell.tgz \
 # The hub scripts (pr-create, thread-send, todo, schedule ...) that sessions call: copied from the hub image, which carries them in /app/scripts. They are plain Node ESM files
 # with no dependencies. UPDATE the digest to a hub image built from a commit that has scripts/hub-client.mjs (jewzaam-labs/discord-agent-hub#198); an older one still works
 # but only writes the hub's state folder, which a sandbox cannot reach.
-FROM ghcr.io/jewzaam-labs/discord-agent-hub@sha256:db1b8aa197fb687815da46cbe697c76709288d7a8c2ad611438a022dcd7acffe AS hubtools
+FROM ghcr.io/jewzaam-labs/discord-agent-hub@sha256:d0081aef5b8cd2fa9b9f4daad8db30d0d9ce4772bd8660fb27fe61ad6a7d1a5d AS hubtools
 
 FROM docker.io/library/node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 
