@@ -2,10 +2,13 @@
 // env FAKE_OS_STATE: one folder per sandbox (files/ = its /sandbox, pids/ = running exec commands) plus calls.log, one JSON line per
 // call (args only, no stdin). FAKE_OS_CREATE_FAIL=1: `sandbox create` exits 1. The remote commands are recognised by shape:
 // `sandbox list` prints the names, `sandbox upload` copies a local folder into the sandbox's files/.
-//   pkill -f -- <id> | sh -c 'mkdir -p ... && cat > "$1"' sh <file> (stdin -> file) | sh -c 'cd "$1" ...; shift; exec "$@"' sh <cwd> <cmd...>
+// Remote scripts are recognised by their first line (#dar:start|status|watch|kill|send, see src/sandbox.ts) and emulated: start spawns a detached
+// fake-supervisor.ts that owns the fake claude, so the claude outlives the exec and the runner like the real one. Also: pkill -f -- <id> |
+// tail -c +N <file> | cat <file> | sh -c 'mkdir -p ... && cat > "$1"' sh <file> (stdin -> file)
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const a = process.argv.slice(2);
 const root = process.env.FAKE_OS_STATE ?? '.';
@@ -52,7 +55,7 @@ if (verb === 'create') {
 }
 if (verb === 'delete') {
   if (!exists) fail('not found');
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 }); // the claude of the sandbox may still hold its logs open (Windows)
   process.exit(0);
 }
 if (verb !== 'exec') fail('unknown verb');
@@ -68,7 +71,7 @@ a.forEach((x, i) => {
 });
 const pids = path.join(dir, 'pids');
 if (cmd[0] === 'pkill') {
-  for (const f of fs.readdirSync(pids)) {
+  for (const f of fs.existsSync(pids) ? fs.readdirSync(pids) : []) {
     if (!fs.readFileSync(path.join(pids, f), 'utf8').includes(cmd[3] ?? '\0')) continue;
     try {
       process.kill(Number(f));
@@ -78,20 +81,84 @@ if (cmd[0] === 'pkill') {
   }
   process.exit(0);
 }
-if (cmd[0] === 'sh' && cmd[2]?.startsWith('mkdir -p')) {
+const rdir = (d: string) => path.join(dir, 'files', d);
+const num = (p: string): number => Number(fs.readFileSync(p, 'utf8').trim());
+const alive = (d: string): boolean => {
+  try {
+    if (fs.existsSync(path.join(d, 'exit'))) return false;
+    process.kill(num(path.join(d, 'pid')), 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const script = cmd[0] === 'sh' && cmd[1] === '-c' ? (cmd[2] ?? '') : '';
+if (script.startsWith('#dar:start')) {
+  const [, , , , d = '', cwd = '', ...run] = cmd;
+  const sd = rdir(d);
+  fs.mkdirSync(sd, { recursive: true });
+  for (const n of ['pid', 'exit', 'cpid']) fs.rmSync(path.join(sd, n), { force: true });
+  for (const n of ['out.log', 'err.log', 'in']) fs.writeFileSync(path.join(sd, n), '');
+  const sup = spawn(
+    process.execPath,
+    [fileURLToPath(new URL('./fake-supervisor.ts', import.meta.url)), sd, cwd, ...run],
+    {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, ...env },
+    },
+  );
+  sup.unref();
+  const t0 = Date.now();
+  setInterval(() => {
+    if (fs.existsSync(path.join(sd, 'cpid'))) process.exit(0);
+    if (Date.now() - t0 > 5000) fail('claude did not start');
+  }, 10);
+} else if (script.startsWith('#dar:status')) {
+  const sd = rdir(cmd[4] ?? '');
+  const ex = path.join(sd, 'exit');
+  console.log(fs.existsSync(ex) ? 'exit ' + fs.readFileSync(ex, 'utf8').trim() : alive(sd) ? 'alive' : 'none');
+} else if (script.startsWith('#dar:send')) {
+  const chunks: Buffer[] = [];
+  process.stdin.on('data', (d: Buffer) => chunks.push(d));
+  process.stdin.on('end', () => fs.appendFileSync(path.join(rdir(cmd[4] ?? ''), 'in'), Buffer.concat(chunks)));
+} else if (script.startsWith('#dar:kill')) {
+  const sd = rdir(cmd[4] ?? '');
+  if (alive(sd)) {
+    for (const n of ['pid', 'cpid'])
+      try {
+        process.kill(num(path.join(sd, n)));
+      } catch {
+        /* gone */
+      }
+    fs.writeFileSync(path.join(sd, 'exit'), '143');
+  }
+} else if (script.startsWith('#dar:watch')) {
+  // follow out.log from byte N-1 until the process has ended, then once more
+  const sd = rdir(cmd[4] ?? '');
+  let off = Number(cmd[5]) - 1;
+  const pump = () => {
+    const b = fs.readFileSync(path.join(sd, 'out.log'));
+    if (b.length > off) process.stdout.write(b.subarray(off));
+    off = b.length;
+  };
+  const timer = setInterval(() => {
+    pump();
+    if (!alive(sd)) {
+      pump();
+      clearInterval(timer);
+    }
+  }, 20);
+} else if (cmd[0] === 'tail' || cmd[0] === 'cat') {
+  const b = fs.readFileSync(path.join(dir, 'files', cmd.at(-1) ?? ''));
+  process.stdout.write(cmd[0] === 'tail' ? b.subarray(Number((cmd[2] ?? '+1').slice(1)) - 1) : b);
+} else if (cmd[0] === 'sh' && cmd[2]?.startsWith('mkdir -p')) {
   const chunks: Buffer[] = [];
   process.stdin.on('data', (d: Buffer) => chunks.push(d));
   process.stdin.on('end', () => {
     const f = path.join(dir, 'files', cmd[4] ?? '');
     fs.mkdirSync(path.dirname(f), { recursive: true });
     fs.writeFileSync(f, Buffer.concat(chunks));
-  });
-} else if (cmd[0] === 'sh' && cmd[2]?.startsWith('cd ')) {
-  const rest = cmd.slice(5);
-  const child = spawn(rest[0] ?? '', rest.slice(1), { stdio: 'inherit', env: { ...process.env, ...env } });
-  fs.writeFileSync(path.join(pids, String(child.pid)), rest.join(' '));
-  child.on('close', (code) => {
-    fs.rmSync(path.join(pids, String(child.pid)), { force: true });
-    process.exit(code ?? 1);
   });
 } else fail('unexpected remote command: ' + cmd.join(' '));

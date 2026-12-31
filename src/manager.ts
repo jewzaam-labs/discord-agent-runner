@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildArgs, FILE_HINT, launchEnv } from './claude.ts';
-import { deleteSandbox, remotePromptFile, startSandbox } from './sandbox.ts';
+import { deleteSandbox, reattachSandbox, remotePromptFile, startSandbox } from './sandbox.ts';
 import { MODEL_RE, type Config } from './config.ts';
 import {
   hostLogPath,
+  isSandboxHost,
   killHostByPid,
   reattachHost,
   removeHostFiles,
@@ -301,7 +302,11 @@ export class Manager {
     if (!host) return;
     let proc: Proc | null;
     try {
-      proc = await reattachHost(this.o.stateDir, host, this.o.owner, this.hostLog(s));
+      const oc = this.o.config.openshell;
+      proc =
+        isSandboxHost(host) && oc
+          ? await reattachSandbox(oc, host, this.hostLog(s))
+          : await reattachHost(this.o.stateDir, host, this.o.owner, this.hostLog(s));
     } catch (e) {
       // Unknown, not gone: keep the host record; the next start (or settle) tries again.
       this.o.logger.write('warn', 'host lookup failed; keeping the host record', {
@@ -589,7 +594,9 @@ export class Manager {
   /** Runner exit: leave every claude running under its host. */
   async shutdown(): Promise<void> {
     this.closing = true;
-    await Promise.all([...this.sessions.values()].map((s) => s.proc?.ready)); // a host's identity must be recorded before we leave it
+    await Promise.all([...this.sessions.values()].map((s) => s.proc?.ready));
+    await Promise.all([...this.sessions.values()].map((s) => s.proc?.drain?.())); // messages written so far have reached the sandbox
+    // a host's identity must be recorded before we leave it
     for (const s of this.sessions.values()) s.detach();
     this.save();
   }
@@ -639,6 +646,9 @@ function isSessionRecord(r: unknown): r is SessionRecord {
     typeof h.pipe === 'string' &&
     (h.gen === undefined || isSafeName(h.gen)) &&
     (h.claudePid === undefined || Number.isSafeInteger(h.claudePid)) &&
+    (h.offset === undefined || (Number.isSafeInteger(h.offset) && h.offset >= 0)) &&
+    (h.busy === undefined || typeof h.busy === 'boolean') &&
+    (h.bg === undefined || h.bg === null || typeof h.bg === 'string') &&
     (h.startTime === null || typeof h.startTime === 'string') &&
     (h.owner === null || typeof h.owner === 'string')
   );

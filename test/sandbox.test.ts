@@ -117,7 +117,7 @@ test('a session gets its own sandbox, a prompt file and a streaming conversation
   assert.ok(!JSON.stringify(calls()).match(/TOKEN|SECRET/i), 'no credential in any CLI argument');
 });
 
-test('a restart reuses the sandbox, kills a stale claude first and resumes', async () => {
+test('a relaunch reuses the sandbox, stops its own claude by pid file (no pattern kill) and resumes', async () => {
   await newSession(h, 'o2');
   await say('o2', 'remember red');
   await waitUntil(async () => (await state('o2')) === 'stopped');
@@ -132,7 +132,8 @@ test('a restart reuses the sandbox, kills a stale claude first and resumes', asy
     calls().some((c) => c[1] === 'list'),
     'the refused second create is checked against the list and the sandbox reused',
   );
-  assert.ok(mine.some((c) => c.includes('pkill') && c.includes(sid)));
+  assert.ok(mine.some((c) => (c[c.indexOf('--') + 3] ?? '').startsWith('#dar:kill')));
+  assert.ok(!calls().some((c) => c.includes('pkill')), 'a dead or killed claude needs no pattern kill');
   assert.ok(calls().some((c) => c.includes('--resume') && c.includes(sid)));
 });
 
@@ -159,16 +160,168 @@ test('a refused sandbox create is reported as spawn_failed with the CLI text onl
   }
 });
 
-test('a runner restart drops the exec stream: the session is crashed once and the next message resumes it', async () => {
-  await newSession(h, 'o5');
+// ---- durable claude: a runner restart must not lose or repeat anything
+
+const remoteOf = (sid: string) => path.join(osState, sandboxName(sid), 'files', 'sandbox', '.dar', sid);
+const hostOf = (key: string): { offset?: number; busy?: boolean } | null => {
+  const saved = JSON.parse(fs.readFileSync(path.join(h.stateDir, 'sessions.json'), 'utf8'));
+  return saved.sessions.find((s: { key: string }) => s.key === key)?.host ?? null;
+};
+const spawnsLog = (): string[] => {
+  try {
+    return fs.readFileSync(path.join(h.fakeState, 'spawns.log'), 'utf8').trim().split('\n');
+  } catch {
+    return [];
+  }
+};
+/** What the sandbox does when claude dies while the runner is down. */
+const killRemote = (sid: string) => {
+  const d = remoteOf(sid);
+  for (const n of ['pid', 'cpid'])
+    try {
+      process.kill(Number(fs.readFileSync(path.join(d, n), 'utf8')));
+    } catch {
+      /* gone */
+    }
+  fs.writeFileSync(path.join(d, 'exit'), '137');
+};
+const of = (events: { key: string; type: string }[], key: string, type: string) =>
+  events.filter((e) => e.key === key && e.type === type);
+
+test('a runner restart in the middle of a turn: the turn completes, nothing is lost or repeated, claude is not relaunched', async () => {
+  const spawned = spawnsLog().length;
+  await newSession(h, 'r1');
   const first = await h.sse();
-  await say('o5', 'remember green');
-  await first.waitFor((e) => e.key === 'o5' && e.type === 'turn.finished');
+  await say('r1', 'remember green');
+  await first.waitFor((e) => e.key === 'r1' && e.type === 'turn.finished');
+  await say('r1', 'SLOW 1500 hold on');
+  await first.waitFor(
+    (e) =>
+      e.key === 'r1' &&
+      e.type === 'message.accepted' &&
+      e.seq > 0 &&
+      of(first.events, 'r1', 'message.accepted').length === 2,
+  );
   first.close();
   await h.restart();
   const sse = await h.sse(0);
-  await sse.waitFor((e) => e.key === 'o5' && e.type === 'session.error');
-  await say('o5', 'what word');
-  await sse.waitFor((e) => e.key === 'o5' && e.type === 'assistant.text' && /green/.test(JSON.stringify(e)));
+  await waitUntil(() => of(sse.events, 'r1', 'turn.finished').length === 2);
+  assert.equal(of(sse.events, 'r1', 'session.error').length, 0, 'no crash is reported');
+  assert.equal(of(sse.events, 'r1', 'assistant.text').length, 2, 'each reply once');
+  const seqs = sse.events.map((e) => e.seq);
+  assert.deepEqual(
+    seqs,
+    [...new Set(seqs)].sort((a, b) => a - b),
+    'event ids strictly increase, no repeat',
+  );
+  await say('r1', 'what word');
+  await sse.waitFor((e) => e.key === 'r1' && e.type === 'assistant.text' && /green/.test(JSON.stringify(e)));
+  assert.equal(spawnsLog().length, spawned + 1, 'one claude process served all turns');
+  assert.ok(!calls().some((c) => c.includes('pkill')), 'no pattern kill on reattach');
+  sse.close();
+});
+
+test('the saved offset is the size of the event log once everything is forwarded', async () => {
+  await newSession(h, 'r2');
+  const sse = await h.sse();
+  await say('r2', 'remember blue');
+  await sse.waitFor((e) => e.key === 'r2' && e.type === 'turn.finished');
+  sse.close();
+  const log = path.join(remoteOf(await sidOf('r2')), 'out.log');
+  await waitUntil(() => hostOf('r2')?.offset === fs.statSync(log).size && fs.statSync(log).size > 0);
+  assert.equal(hostOf('r2')?.busy, false);
+});
+
+test('an open question survives the restart and its answer reaches claude through the new transport', async () => {
+  await newSession(h, 'r3');
+  const first = await h.sse();
+  await say('r3', 'ASK');
+  const asked = await first.waitFor((e) => e.key === 'r3' && e.type === 'question.asked');
+  first.close();
+  await h.restart();
+  const sse = await h.sse(0);
+  const q = (await h.api('GET', '/v1/sessions/r3')).json.question as { requestId: string };
+  assert.equal(q.requestId, (asked.question as { requestId: string }).requestId);
+  assert.equal(of(sse.events, 'r3', 'question.asked').length, 1, 'the question is not asked twice');
+  assert.equal(
+    (await h.api('POST', '/v1/sessions/r3/answer', { requestId: q.requestId, answers: { 'Which color?': 'Blue' } }))
+      .status,
+    202,
+  );
+  await sse.waitFor((e) => e.key === 'r3' && e.type === 'assistant.text' && /Blue/.test(JSON.stringify(e)));
+  sse.close();
+});
+
+test('claude died while the runner was down: output it left is delivered, the session ends as crashed or exited, the next message resumes', async () => {
+  const spawned = spawnsLog().length;
+  await newSession(h, 'r4');
+  const first = await h.sse();
+  await say('r4', 'remember red');
+  await first.waitFor((e) => e.key === 'r4' && e.type === 'turn.finished');
+  first.close();
+  const sid = await sidOf('r4');
+  const line = {
+    type: 'assistant',
+    parent_tool_use_id: null,
+    message: {
+      model: 'fake-sonnet',
+      content: [{ type: 'text', text: 'written while away' }],
+      usage: { input_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  };
+  const result = {
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    result: 'written while away',
+    usage: line.message.usage,
+    total_cost_usd: 0.02,
+    num_turns: 1,
+    modelUsage: { 'fake-sonnet': { contextWindow: 1000 } },
+  };
+  await h.restart(() => {
+    killRemote(sid);
+    const text = [line, result].map((l) => JSON.stringify({ session_id: sid, ...l }) + '\n').join('');
+    fs.appendFileSync(path.join(remoteOf(sid), 'out.log'), text);
+  });
+  const sse = await h.sse(0);
+  await sse.waitFor((e) => e.key === 'r4' && e.type === 'session.error');
+  assert.equal(of(sse.events, 'r4', 'session.error').length, 1);
+  assert.equal(
+    sse.events.filter(
+      (e) => e.key === 'r4' && e.type === 'assistant.text' && /written while away/.test(JSON.stringify(e)),
+    ).length,
+    1,
+  );
+  await say('r4', 'what word');
+  await sse.waitFor((e) => e.key === 'r4' && e.type === 'assistant.text' && /red/.test(JSON.stringify(e)));
+  assert.ok(
+    spawnsLog()
+      .slice(spawned)
+      .some((l) => l.includes('--resume')),
+  );
+  sse.close();
+});
+
+test('a record from the exec-based backend (no offset) is reported crashed and not reattached', async () => {
+  await newSession(h, 'r5');
+  const first = await h.sse();
+  await say('r5', 'remember pink');
+  await first.waitFor((e) => e.key === 'r5' && e.type === 'turn.finished');
+  first.close();
+  const sid = await sidOf('r5');
+  await h.runner.shutdown();
+  const file = path.join(h.stateDir, 'sessions.json');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete saved.sessions.find((s: { key: string }) => s.key === 'r5').host.offset;
+  fs.writeFileSync(file, JSON.stringify(saved));
+  killRemote(sid); // the old exec-based claude is not ours to adopt; the runner of that time left nothing durable
+  h.runner = await (
+    await import('../src/runner.ts')
+  ).startRunner({ configDir: h.configDir, stateDir: h.stateDir, claudeHome: h.claudeHome, quiet: true });
+  const sse = await h.sse(0);
+  await sse.waitFor((e) => e.key === 'r5' && e.type === 'session.error');
+  await say('r5', 'what word');
+  await sse.waitFor((e) => e.key === 'r5' && e.type === 'assistant.text' && /pink/.test(JSON.stringify(e)));
   sse.close();
 });
