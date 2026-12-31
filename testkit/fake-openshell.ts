@@ -42,6 +42,9 @@ if (verb === 'upload') {
 }
 if (verb === 'create') {
   if (process.env.FAKE_OS_CREATE_FAIL) fail('create refused');
+  // OpenShell 0.1.13: "name exceeds maximum length (25 > 19)"
+  if (name.length > 19) fail(`name exceeds maximum length (${name.length} > 19)`);
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(name)) fail('invalid name');
   if (exists) fail('sandbox already exists');
   fs.mkdirSync(path.join(dir, 'files'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'pids'));

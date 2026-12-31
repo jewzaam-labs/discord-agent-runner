@@ -6,12 +6,15 @@
 // Unverified on a cluster: that `sandbox exec` streams stdin before EOF (make runner-exec-stream-test in setup-k3s measures it),
 // that `sandbox upload <dir> <dir>` puts the directory's files under the destination, that a killed local exec stops the remote command (hence the explicit pkill).
 import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import type { OpenShellConfig } from './config.ts';
 import { SANDBOX_PIPE, type HostLog, type HostRecord, type Proc } from './host-client.ts';
 import { isSafeName } from './ids.ts';
 
-export const sandboxName = (sessionId: string): string => `dar-${sessionId.toLowerCase()}`;
+/** `dar-` + 15 hex of sha256(session id): 19 chars, the OpenShell 0.1.13 name limit; lowercase alnum and hyphen; stable per session. */
+export const sandboxName = (sessionId: string): string =>
+  `dar-${createHash('sha256').update(sessionId).digest('hex').slice(0, 15)}`;
 /** Where the system prompt goes inside the sandbox (written over exec stdin, which is small and ends at EOF). */
 export const remotePromptFile = (sessionId: string): string => `/sandbox/.dar/${sessionId}.md`;
 
