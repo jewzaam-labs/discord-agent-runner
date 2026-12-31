@@ -22,6 +22,16 @@ const CREATE_MS = 10 * 60 * 1000; // cold start of a sandbox
 const SHORT_MS = 60 * 1000;
 const UPLOAD_MS = 2 * 60 * 1000;
 
+/** Last bytes of CLI stderr for runner.log: credential-looking values masked, one line. The CLI text holds no conversation. */
+export const cliReason = (t: string, max = 300): string =>
+  t
+    .trim()
+    .replace(/(sk-ant-|ghp_|gho_|ghs_|github_pat_)[\w-]+/g, '$1***')
+    .replace(/\b(bearer|basic)\s+[\w.~+/=-]+/gi, '$1 ***')
+    .replace(/\b([\w-]*(?:token|secret|password|passwd|key|credential)[\w-]*)([=:]\s*)\S+/gi, '$1$2***')
+    .replace(/\s+/g, ' ')
+    .slice(-max);
+
 interface CliResult {
   code: number | null;
   out: string;
