@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { parseConfig } from '../src/config.ts';
-import { sandboxName } from '../src/sandbox.ts';
+import { cliReason, sandboxName } from '../src/sandbox.ts';
 import { newSession, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
 
 const FAKE_OS = fileURLToPath(new URL('../testkit/fake-openshell.ts', import.meta.url));
@@ -171,4 +171,26 @@ test('a runner restart drops the exec stream: the session is crashed once and th
   await say('o5', 'what word');
   await sse.waitFor((e) => e.key === 'o5' && e.type === 'assistant.text' && /green/.test(JSON.stringify(e)));
   sse.close();
+});
+
+test('cliReason masks credential-looking values and keeps the tail on one line', () => {
+  const t = 'bad\nAuthorization: Bearer abc.def-1 token=xyz sk-ant-oat01-AAA ghp_BBB';
+  const r = cliReason(t);
+  assert.ok(!/abc\.def|xyz|AAA|BBB/.test(r), r);
+  assert.ok(!r.includes('\n'));
+  assert.equal(cliReason('x'.repeat(500)).length, 300);
+});
+
+test('a refused sandbox create puts the CLI reason in runner.log', async () => {
+  process.env.FAKE_OS_CREATE_FAIL = '1';
+  try {
+    await newSession(h, 'o6');
+    const sse = await h.sse();
+    await say('o6', 'hi');
+    await sse.waitFor((x) => x.key === 'o6' && x.type === 'session.error');
+    sse.close();
+    assert.match(fs.readFileSync(h.runner.logger.file, 'utf8'), /sandbox create failed \(exit 1\): create refused/);
+  } finally {
+    delete process.env.FAKE_OS_CREATE_FAIL;
+  }
 });
