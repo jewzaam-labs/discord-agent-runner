@@ -1,0 +1,8 @@
+.git
+.worktrees
+.agent
+node_modules
+coverage
+test
+testkit
+docs

@@ -1,0 +1,89 @@
+# Builds the runner image. A pull request only builds it (a broken Containerfile fails here, not on the cluster);
+# a push to main also pushes it to GHCR. Deploy by the digest printed in the job summary, never by tag.
+name: image
+
+on:
+  push:
+    branches: [main]
+    paths: [Containerfile, .dockerignore, package.json, package-lock.json, 'src/**', 'scripts/**']
+  merge_group:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      [
+        Containerfile,
+        .dockerignore,
+        package.json,
+        package-lock.json,
+        'src/**',
+        'scripts/**',
+        .github/workflows/image.yml,
+      ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Builds PR-controlled content: read-only token, no push.
+  build:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Containerfile
+          push: false
+  # Only after a push to main: the one job with a write token.
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/discord-agent-runner
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Containerfile
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+      - name: Digest
+        run: echo "Deploy ${IMAGE}@${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+  # Opens or updates the setup-k3s PR that pins this digest. Skipped until the repo has the IMAGE_BUMP_CLIENT_ID variable and the IMAGE_BUMP_PRIVATE_KEY secret.
+  bump:
+    needs: publish
+    if: vars.IMAGE_BUMP_CLIENT_ID != ''
+    uses: jewzaam-labs/standards/.github/workflows/gitops-image-bump.yml@7a09e6ed5491e2d0e5277dea5c203b7582d14ade
+    with:
+      image: ghcr.io/jewzaam-labs/discord-agent-runner
+      digest: ${{ needs.publish.outputs.digest }}
+      files: gitops/apps/discord-agent-runner/configmap-config.yaml
+      scope: discord-agent-runner
+      client-id: ${{ vars.IMAGE_BUMP_CLIENT_ID }}
+    secrets:
+      private-key: ${{ secrets.IMAGE_BUMP_PRIVATE_KEY }}

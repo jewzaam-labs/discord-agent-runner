@@ -1,7 +1,9 @@
 # Quality gate for a TypeScript-on-Node project. Node runs .ts directly (type stripping); tsc only type-checks.
-.PHONY: check help install install-dev uninstall run format test-lint test-unit test-coverage test-format test-typecheck clean
+.PHONY: image check help install install-dev uninstall run format test-lint test-unit test-coverage test-format test-typecheck clean
 
 NPM ?= npm
+CONTAINER_TOOL ?= podman
+IMAGE_REF ?= discord-agent-runner:dev
 
 check: test-format test-lint test-typecheck test-coverage  ## Run full quality gate (default)
 
@@ -43,3 +45,6 @@ test-coverage: install  ## Run unit tests with an 80% line coverage threshold
 
 clean:  ## Remove installed dependencies and coverage output
 	rm -rf node_modules coverage
+
+image:  ## Build the container image (podman or docker: CONTAINER_TOOL=docker)
+	$(CONTAINER_TOOL) build -t $(IMAGE_REF) -f Containerfile .
