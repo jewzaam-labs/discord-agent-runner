@@ -126,3 +126,10 @@ test('run() keeps stderr and tells a timeout from a failing exit', async () => {
   assert.equal(slow.timedOut, true);
   assert.match(runFailure(slow), /^timed out/);
 });
+
+test('openshell.hubUrl must be an https URL', () => {
+  const os = (hubUrl: unknown) => parseConfig({ backend: 'openshell', openshell: { image: 'i', hubUrl } });
+  assert.equal(os('https://hub.test').openshell!.hubUrl, 'https://hub.test');
+  assert.equal(os(undefined).openshell!.hubUrl, undefined);
+  for (const bad of ['http://hub.test', 'hub.test', '', 5, 'https://']) assert.throws(() => os(bad), /hubUrl/);
+});

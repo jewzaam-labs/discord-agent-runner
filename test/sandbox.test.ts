@@ -47,7 +47,10 @@ before(async () => {
   const rules = path.join(tmp, 'rules');
   fs.mkdirSync(rules);
   fs.writeFileSync(path.join(rules, 'git-prs.md'), 'rule');
-  h = await startHarness({ backend: 'openshell', openshell: { ...openshell, rulesDir: rules } });
+  h = await startHarness({
+    backend: 'openshell',
+    openshell: { ...openshell, rulesDir: rules, hubUrl: 'https://hub.test' },
+  });
 });
 after(async () => {
   await h.cleanup();
@@ -114,6 +117,7 @@ test('a session gets its own sandbox, a prompt file and a streaming conversation
   const run = calls().find((c) => c.includes('--session-id'))!;
   assert.ok(run.includes('--append-system-prompt-file') && run.includes(`/sandbox/.dar/${sid}.md`));
   assert.ok(run.includes(`HUB_THREAD_ID=o1`));
+  assert.ok(run.includes('HUB_URL=https://hub.test'));
   assert.ok(!JSON.stringify(calls()).match(/TOKEN|SECRET/i), 'no credential in any CLI argument');
 });
 

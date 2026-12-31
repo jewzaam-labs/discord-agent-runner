@@ -22,6 +22,8 @@ export interface OpenShellConfig {
   workspace?: string;
   /** Absolute folder (same path in the runner and in each sandbox, e.g. the rules clone) uploaded into a sandbox at every launch. */
   rulesDir?: string;
+  /** https URL of the hub, exported to each session as HUB_URL: the hub scripts in the sandbox call it instead of writing the hub's state folder. Not a credential (the token is a gateway provider). */
+  hubUrl?: string;
   /** Extra `sandbox create` arguments, e.g. ["--cpu", "2", "--memory", "4Gi"]. */
   createArgs: string[];
 }
@@ -70,7 +72,18 @@ export function defaultConfig(): Config {
 
 const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
 
-const OPENSHELL_KEYS = ['command', 'argsPrefix', 'image', 'providers', 'policy', 'workspace', 'createArgs', 'rulesDir'];
+const HTTPS_URL = /^https:\/\/[^\s/]+(\/\S*)?$/;
+const OPENSHELL_KEYS = [
+  'command',
+  'argsPrefix',
+  'image',
+  'providers',
+  'policy',
+  'workspace',
+  'createArgs',
+  'rulesDir',
+  'hubUrl',
+];
 
 function parseOpenShell(raw: unknown): OpenShellConfig {
   const bad = (k: string, what: string) => {
@@ -88,6 +101,8 @@ function parseOpenShell(raw: unknown): OpenShellConfig {
   if (!isStrings(o.createArgs)) bad('createArgs', 'an array of strings');
   for (const k of ['policy', 'workspace', 'rulesDir'])
     if (o[k] !== undefined && (typeof o[k] !== 'string' || !o[k])) bad(k, 'a non-empty string');
+  if (o.hubUrl !== undefined && (typeof o.hubUrl !== 'string' || !HTTPS_URL.test(o.hubUrl)))
+    bad('hubUrl', 'an https URL');
   return o as unknown as OpenShellConfig;
 }
 
