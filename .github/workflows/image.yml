@@ -73,7 +73,7 @@ jobs:
     with:
       image: ghcr.io/jewzaam-labs/discord-agent-runner
       digest: ${{ needs.publish.outputs.digest }}
-      files: gitops/apps/discord-agent-runner/configmap-config.yaml gitops/apps/discord-agent-runner/deployment.yaml
+      files: gitops/apps/discord-agent-runner/configmap-config.yaml gitops/apps/discord-agent-runner/deployment.yaml gitops/apps/discord-agent-runner/job-bootstrap.yaml
       scope: discord-agent-runner
       client-id: ${{ vars.IMAGE_BUMP_CLIENT_ID }}
     secrets:
