@@ -31,6 +31,13 @@ test('config: backend defaults to local; openshell needs an image and rejects un
   assert.deepEqual(c.openshell, { command: 'openshell', argsPrefix: [], providers: [], createArgs: [], image: 'i' });
 });
 
+test('sandboxName: at most 19 chars, lowercase alnum and hyphen, stable, distinct per session', () => {
+  const a = '3f2b8c1e-0d4a-4b7e-9c11-aa22bb33cc44';
+  assert.match(sandboxName(a), /^[a-z][a-z0-9-]{0,18}$/);
+  assert.equal(sandboxName(a), sandboxName(a));
+  assert.notEqual(sandboxName(a), sandboxName(a.replace(/4$/, '5')));
+});
+
 let h: Harness;
 let osState: string;
 before(async () => {
