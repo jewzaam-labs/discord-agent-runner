@@ -198,7 +198,10 @@ export class Manager {
           promptFile: remotePromptFile(s.rec.sessionId),
         }),
         cwd: s.rec.cwd,
-        env: launchEnv(config, {}, s.key) as Record<string, string>,
+        env: {
+          ...(launchEnv(config, {}, s.key) as Record<string, string>),
+          ...(config.openshell.hubUrl ? { HUB_URL: config.openshell.hubUrl } : {}),
+        },
         prompt,
         log: this.hostLog(s),
       });
