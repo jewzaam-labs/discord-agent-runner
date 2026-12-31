@@ -19,6 +19,12 @@ export interface HostRecord {
   gen?: string;
   /** The claude pid from the host's hello (Linux: also its process group id), so a hard kill of a hung host can reach claude too. */
   claudePid?: number;
+  /** openshell backend: bytes of the sandbox event log forwarded up to the last complete line (the reattach resumes there). Absent = exec-based record, not reattachable. */
+  offset?: number;
+  /** openshell backend: a user message was sent and no result seen yet. */
+  busy?: boolean;
+  /** openshell backend: the last background_tasks_changed line, for the hello of a reattach. */
+  bg?: string | null;
 }
 
 export interface Hello {
@@ -38,6 +44,8 @@ export interface Proc extends EventEmitter {
   write(s: string): void;
   kill(): void;
   detach(): void;
+  /** Resolves once everything written so far has reached the process (the runner waits for it before it exits). */
+  drain?(): Promise<void>;
 }
 
 /** A session of the openshell backend has no host process: its record names a sandbox, so a pid lookup or kill must skip it. */
@@ -391,7 +399,7 @@ export async function reattachHost(
   me: string,
   log?: HostLog,
 ): Promise<Proc | null> {
-  if (isSandboxHost(host)) return null; // the CLI stream died with the runner; the next message resumes the session
+  if (isSandboxHost(host)) return null; // reattachSandbox (sandbox.ts) handles these
   let info: Awaited<ReturnType<typeof probes.lookup>> = null;
   for (let i = 1; ; i++) {
     try {
