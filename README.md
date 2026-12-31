@@ -58,6 +58,18 @@ curl -N -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8420/v1/events?since
 | `model`              | `sonnet`                         | Used when `PUT` has no model.                                                                                                                                                       |
 | `disableAutoCompact` | `false`                          | `true` starts claude with `DISABLE_AUTO_COMPACT=1`. Set it when the hub's `autoCompactPct` is on (default 70): the hub compacts, claude must not race it.                           |
 | `sessionAccount`     | none                             | Reserved for running sessions under a separate OS account. **Not implemented**: setting it makes the runner refuse to start.                                                        |
+| `backend`            | `local`                          | `openshell`: run each session's Claude in its own OpenShell sandbox (see below). Default unchanged.                                                                                 |
+| `openshell`          | none                             | Required with `backend: openshell`: `image` (required), `providers`, `policy`, `workspace`, `rulesDir`, `createArgs`, `command` (`openshell`), `argsPrefix`.                        |
+
+## OpenShell backend
+
+`"backend": "openshell"` starts each session's Claude with `openshell sandbox exec` in a sandbox of its own (`dar-<sessionId>`), created on the session's first launch (a refused create that finds the name in `sandbox list` reuses it) from `openshell.image` with the gateway `providers` and `policy`. Only the `claude` process runs in the sandbox; the runner stays outside and holds no Claude or GitHub token (the gateway providers hand the sandbox placeholders). The runner needs the `openshell` CLI and a gateway identity; `claudeCommand`, `claudeArgsPrefix` and `claudeFlags` apply inside the sandbox.
+
+- `rulesDir` (the same absolute path in the runner and in each sandbox) is uploaded at every launch; an upload failure is logged and the session starts without the refresh.
+- The system prompt is written to `/sandbox/.dar/<sessionId>.md` over a short exec, then claude runs as one long-lived exec: stream-json over its stdin and stdout.
+- Idle exit, stop and runner exit end the exec and keep the sandbox; deleting the session deletes the sandbox. A dropped exec may leave claude running in the sandbox, so every launch into an existing sandbox first runs `pkill -f -- <sessionId>`.
+- A runner restart drops the exec stream, so a live session is reported once as `session.error` `crashed`; the next message resumes it (`--resume`) when the sandbox's `/sandbox` storage kept the transcript, else the one automatic retry starts a new conversation (history lost).
+- Unverified on a cluster: that `sandbox exec` streams stdin before EOF (the CLI 0.1.9 measured buffering until EOF), that `sandbox upload <dir> <dir>` puts the directory's files under the destination, and that a killed local exec stops the remote command. Without stdin streaming the backend does not work.
 
 ## Security model
 

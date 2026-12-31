@@ -8,7 +8,27 @@ import { assertOwnerOnly, ensureOwnerDir, isWin, restrictToOwner } from './platf
 /** Model name: first char alphanumeric, so it can never read as a CLI flag. */
 export const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._[\]-]{0,63}$/;
 
+/** Where Claude runs for the `openshell` backend: one OpenShell sandbox per session, started and driven through the CLI. */
+export interface OpenShellConfig {
+  command: string;
+  argsPrefix: string[];
+  /** Sandbox image (a digest-pinned reference). */
+  image: string;
+  /** Gateway providers attached to each sandbox (their credentials stay in the gateway). */
+  providers: string[];
+  /** Sandbox network policy file (a path the CLI can read). */
+  policy?: string;
+  /** Gateway workspace; sets OPENSHELL_WORKSPACE for the CLI. */
+  workspace?: string;
+  /** Absolute folder (same path in the runner and in each sandbox, e.g. the rules clone) uploaded into a sandbox at every launch. */
+  rulesDir?: string;
+  /** Extra `sandbox create` arguments, e.g. ["--cpu", "2", "--memory", "4Gi"]. */
+  createArgs: string[];
+}
+
 export interface Config {
+  backend: 'local' | 'openshell';
+  openshell?: OpenShellConfig;
   port: number;
   bindAddress: string;
   tlsCert?: string;
@@ -26,12 +46,13 @@ export interface Config {
   sessionAccount?: string;
 }
 
-const OPTIONAL_KEYS = ['tlsCert', 'tlsKey', 'sessionAccount'];
+const OPTIONAL_KEYS = ['tlsCert', 'tlsKey', 'sessionAccount', 'openshell'];
 
 export const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
 
 export function defaultConfig(): Config {
   return {
+    backend: 'local',
     port: 8420,
     bindAddress: '127.0.0.1',
     allowedRoots: [path.join(os.homedir(), 'source')],
@@ -49,6 +70,27 @@ export function defaultConfig(): Config {
 
 const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
 
+const OPENSHELL_KEYS = ['command', 'argsPrefix', 'image', 'providers', 'policy', 'workspace', 'createArgs', 'rulesDir'];
+
+function parseOpenShell(raw: unknown): OpenShellConfig {
+  const bad = (k: string, what: string) => {
+    throw new Error(`config.json: "openshell.${k}" must be ${what}`);
+  };
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+    throw new Error('config.json: "openshell" must be an object');
+  const unknown = Object.keys(raw).filter((k) => !OPENSHELL_KEYS.includes(k));
+  if (unknown.length) throw new Error(`config.json: unknown "openshell" key(s): ${unknown.join(', ')}`);
+  const o = { command: 'openshell', argsPrefix: [], providers: [], createArgs: [], ...raw } as Record<string, unknown>;
+  if (typeof o.command !== 'string' || !o.command) bad('command', 'a non-empty string');
+  if (!isStrings(o.argsPrefix)) bad('argsPrefix', 'an array of strings');
+  if (typeof o.image !== 'string' || !o.image) bad('image', 'a non-empty string');
+  if (!isStrings(o.providers)) bad('providers', 'an array of strings');
+  if (!isStrings(o.createArgs)) bad('createArgs', 'an array of strings');
+  for (const k of ['policy', 'workspace', 'rulesDir'])
+    if (o[k] !== undefined && (typeof o[k] !== 'string' || !o[k])) bad(k, 'a non-empty string');
+  return o as unknown as OpenShellConfig;
+}
+
 /** Merge user JSON over the defaults and validate it. Throws an Error with a message fit for the operator. */
 export function parseConfig(raw: unknown): Config {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
@@ -60,6 +102,9 @@ export function parseConfig(raw: unknown): Config {
   const bad = (k: string, what: string) => {
     throw new Error(`config.json: "${k}" must be ${what}`);
   };
+  if (c.backend !== 'local' && c.backend !== 'openshell') bad('backend', '"local" or "openshell"');
+  if (c.backend === 'openshell') c.openshell = parseOpenShell(c.openshell ?? {});
+  else if (c.openshell !== undefined) throw new Error('config.json: "openshell" needs "backend": "openshell"');
   if (!Number.isInteger(c.port) || c.port < 0 || c.port > 65535) bad('port', 'an integer 0-65535');
   if (typeof c.bindAddress !== 'string' || !c.bindAddress) bad('bindAddress', 'a non-empty string');
   if (!isStrings(c.allowedRoots) || !c.allowedRoots.every((r) => path.isAbsolute(r)))
