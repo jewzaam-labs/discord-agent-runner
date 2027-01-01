@@ -131,3 +131,12 @@ test('put: backend local is refused when it is not configured', () => {
   for (const cfg of [{}, { backend: 'openshell', openshell: {} }])
     assert.throws(() => manager(cfg).m.put('a', { cwd: '/x', backend: 'local' }), /not configured/);
 });
+
+test('put: a local session with a sessionId is refused as such, before any transcript lookup', () => {
+  const { m, dir } = manager(enabled);
+  assert.throws(() => m.put('a', { cwd: dir, backend: 'local', sessionId: 'not-a-uuid' }), /cannot adopt/);
+  assert.throws(
+    () => m.put('b', { cwd: dir, backend: 'local', sessionId: '11111111-1111-4111-8111-111111111111' }),
+    /cannot adopt/,
+  );
+});
