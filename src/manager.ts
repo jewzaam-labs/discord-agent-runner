@@ -486,7 +486,14 @@ export class Manager {
       throw new RunnerError(400, 'the local model is not configured (openshell.local)');
     if (existing && backend !== was) {
       // A live swap: only between turns, and never into a window the transcript does not fit (claude resumes the same conversation).
-      if (existing.state !== 'stopped') throw new RunnerError(409, 'a turn is running: try again when it finishes');
+      // Idle = the same test that lets a slot be taken from a session (evictable); a session without a process is idle when nothing is queued.
+      if (existing.live ? !existing.evictable : existing.state !== 'stopped')
+        throw new RunnerError(
+          409,
+          existing.rec.queue.length
+            ? 'messages are waiting: try again when they have been answered'
+            : 'a turn is running: try again when it finishes',
+        );
       const limit = local ? Math.floor((local.contextTokens * local.autoCompactPct) / 100) : 0;
       const tokens = existing.rec.contextTokens;
       if (backend === 'local' && tokens !== undefined && tokens > limit)
