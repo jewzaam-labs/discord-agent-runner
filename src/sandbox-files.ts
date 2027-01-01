@@ -21,7 +21,7 @@ export const SANDBOX_IN = '/sandbox/in';
 /** Folders a session may hand files out of. */
 export const OUT_ROOTS = [SANDBOX_OUT, '/tmp'];
 /** The hub's attachable types (discord-agent-hub src/util/files.ts EXT): a refusal here saves a round trip. */
-const EXT = new Set([
+export const EXT = new Set([
   '.png',
   '.jpg',
   '.jpeg',
@@ -71,7 +71,7 @@ export function safeName(raw: string): string {
 
 export const SANDBOX_FILE_HINT =
   `File sharing: to send the user a file or screenshot, write it under ${SANDBOX_OUT}/ (or /tmp) and put a line \`[[file:<absolute path>]]\` in your final reply (one line per file, at most 10). ` +
-  'Allowed types: png jpg gif webp mp4 txt md log csv json pdf zip. The line is removed from the message and the file is delivered to the user. ' +
+  `Allowed types: ${[...EXT].map((e) => e.slice(1)).join(' ')}. The line is removed from the message and the file is delivered to the user. ` +
   `Files the user sends you are in ${SANDBOX_IN}/ (the message lists them).`;
 
 export const stageDir = (stateDir: string, sessionId: string): string => path.join(stateDir, 'in', sessionId);
@@ -162,41 +162,74 @@ export async function stageUpload(
   return `${SANDBOX_IN}/${name}`;
 }
 
-/** Push every staged file of the session into the sandbox, then delete it locally. Throws when a push fails (the file stays staged). */
-export async function pushStaged(c: OpenShellConfig, sessionId: string, dir: string): Promise<void> {
+/**
+ * Push every staged file of the session into the sandbox and delete it locally. A push has its own failure policy: a file that still
+ * fails after `tries` attempts is logged and dropped from the stage folder (it would fail every later send too) and its name is returned,
+ * so the caller can tell the model it is unavailable. Never throws.
+ */
+export async function pushStaged(
+  c: OpenShellConfig,
+  sessionId: string,
+  dir: string,
+  log?: (msg: string, fields: Record<string, unknown>) => void,
+  retryMs = 1000,
+  tries = 3,
+): Promise<string[]> {
   let names: string[];
   try {
     names = fs.readdirSync(dir).filter((n) => NAME_RE.test(n));
   } catch {
-    return; // nothing was staged
+    return []; // nothing was staged
   }
+  const unavailable: string[] = [];
   for (const n of names) {
     const f = path.join(dir, n);
-    const code = await new Promise<number | null>((resolve) => {
-      const child = spawn(
-        c.command,
-        [
-          ...c.argsPrefix,
-          ...execArgs(
-            sandboxName(sessionId),
-            [],
-            ['sh', '-c', 'mkdir -p /sandbox/in && cat > "$1"', 'sh', `${SANDBOX_IN}/${n}`],
-          ),
-        ],
-        { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, env: cliEnv(c) },
-      );
-      const timer = setTimeout(() => child.kill(), PUSH_MS);
-      child.on('error', () => resolve(-1));
-      child.on('close', (x) => {
-        clearTimeout(timer);
-        resolve(x);
-      });
-      child.stdin.on('error', () => {});
-      fs.createReadStream(f)
-        .on('error', () => child.kill())
-        .pipe(child.stdin);
-    });
-    if (code !== 0) throw new Error(`pushing ${n} into the sandbox failed (exit ${code})`);
+    let code: number | null = -1;
+    for (let i = 0; i < tries && code !== 0; i++) {
+      if (i) await new Promise((r) => setTimeout(r, retryMs));
+      code = await pushOne(c, sessionId, n, f);
+    }
+    if (code !== 0) {
+      log?.('a staged file could not be pushed into the sandbox and is dropped', { file: n, exit: code });
+      unavailable.push(n);
+    }
     fs.rmSync(f, { force: true });
   }
+  return unavailable;
+}
+
+function pushOne(c: OpenShellConfig, sessionId: string, n: string, f: string): Promise<number | null> {
+  return new Promise((resolve) => {
+    const child = spawn(
+      c.command,
+      [
+        ...c.argsPrefix,
+        ...execArgs(
+          sandboxName(sessionId),
+          [],
+          ['sh', '-c', 'mkdir -p /sandbox/in && cat > "$1"', 'sh', `${SANDBOX_IN}/${n}`],
+        ),
+      ],
+      { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, env: cliEnv(c) },
+    );
+    const timer = setTimeout(() => child.kill(), PUSH_MS);
+    child.on('error', () => resolve(-1));
+    child.on('close', (x) => {
+      clearTimeout(timer);
+      resolve(x);
+    });
+    child.stdin.on('error', () => {});
+    fs.createReadStream(f)
+      .on('error', () => child.kill())
+      .pipe(child.stdin);
+  });
+}
+
+/** Copy a file of the runner's own filesystem (an attachment in the form older hubs send) into the staging folder; returns its sandbox path. */
+export function stageLocal(stateDir: string, sessionId: string, file: string): string {
+  const dir = stageDir(stateDir, sessionId);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const name = randomUUID().slice(0, 8) + '-' + safeName(file);
+  fs.copyFileSync(file, path.join(dir, name));
+  return SANDBOX_IN + '/' + name;
 }

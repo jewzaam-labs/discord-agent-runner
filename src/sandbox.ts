@@ -17,7 +17,6 @@ import { StringDecoder } from 'node:string_decoder';
 import type { LocalModelConfig, OpenShellConfig } from './config.ts';
 import { SANDBOX_PIPE, type HostLog, type HostRecord, type Proc } from './host-client.ts';
 import { isSafeName } from './ids.ts';
-import { pushStaged } from './sandbox-files.ts';
 
 /** `dar-` + 15 hex of sha256(session id): 19 chars, the OpenShell 0.1.13 name limit; lowercase alnum and hyphen; stable per session. */
 export const sandboxName = (sessionId: string): string =>
@@ -226,15 +225,33 @@ export interface SandboxStart {
   /** Content of the system prompt file; written into the sandbox at remotePromptFile(sessionId). */
   prompt: string;
   log?: HostLog;
-  /** Runner-side folder of files the user sent (sandbox-files.ts): pushed into /sandbox/in before the next message. */
-  stage?: string;
+  /** Copies files the user sent into /sandbox/in before each message; resolves with the names it could not deliver. Never rejects. */
+  push?: () => Promise<string[]>;
 }
 
 interface Attach {
   config: OpenShellConfig;
   host: HostRecord;
   log?: HostLog;
-  stage?: string;
+  push?: () => Promise<string[]>;
+}
+
+/** What the model is told about staged files that could not be delivered. */
+const unavailableNote = (names: string[]): string =>
+  String.fromCharCode(10, 10) +
+  'Attached files not available (they could not be copied into the sandbox): ' +
+  names.join(', ');
+
+/** A user message line (stream-json) with a note about unavailable files added to its text; anything else is sent unchanged. */
+function withNote(line: string, names: string[]): string {
+  try {
+    const m = JSON.parse(line) as { type?: string; message?: { content?: unknown } };
+    if (m.type !== 'user' || typeof m.message?.content !== 'string') return line;
+    m.message.content += unavailableNote(names);
+    return JSON.stringify(m) + String.fromCharCode(10);
+  } catch {
+    return line;
+  }
 }
 
 export class SandboxProc extends EventEmitter implements Proc {
@@ -250,7 +267,7 @@ export class SandboxProc extends EventEmitter implements Proc {
   private name: string;
   private sessionId: string;
   private log?: HostLog;
-  private stage?: string;
+  private push?: () => Promise<string[]>;
   private pos = 0; // bytes of out.log received (a partial line included): where an in-process re-open continues
   private dec = new StringDecoder('utf8');
   private scanBuf = '';
@@ -263,7 +280,7 @@ export class SandboxProc extends EventEmitter implements Proc {
       this.o = null;
       this.c = o.config;
       this.log = o.log;
-      this.stage = o.stage;
+      this.push = o.push;
       this.host = o.host;
       this.sessionId = o.host.sessionId;
       this.name = sandboxName(this.sessionId);
@@ -281,7 +298,7 @@ export class SandboxProc extends EventEmitter implements Proc {
     this.o = o;
     this.c = o.config;
     this.log = o.log;
-    this.stage = o.stage;
+    this.push = o.push;
     this.sessionId = o.sessionId;
     this.name = sandboxName(o.sessionId);
     this.host = {
@@ -497,14 +514,14 @@ export class SandboxProc extends EventEmitter implements Proc {
   /** Messages go through short execs, one after the other (order matters), each retried a few times. */
   private send(s: string): void {
     this.sends = this.sends.then(async () => {
+      // Files the user sent go in before the message that names them. A file that cannot go in is dropped and the model is told; the send goes on.
+      try {
+        const bad = (await this.push?.()) ?? [];
+        if (bad.length) s = withNote(s, bad);
+      } catch (e) {
+        this.log?.('pushing files into the sandbox failed', { sandbox: this.name, detail: (e as Error).message });
+      }
       for (let i = 0; i < 3 && !this.closed; i++) {
-        try {
-          if (this.stage) await pushStaged(this.c, this.sessionId, this.stage); // files the user sent go in before the message that names them
-        } catch (e) {
-          this.log?.('pushing files into the sandbox failed', { sandbox: this.name, detail: (e as Error).message });
-          await new Promise((x) => setTimeout(x, 1000));
-          continue;
-        }
         const r = await cli(this.c, execArgs(this.name, [], sh(SEND, remoteDir(this.sessionId))), SHORT_MS, s);
         if (r.code === 0) return;
         this.log?.('sending to the sandbox failed', { sandbox: this.name, exit: r.code, attempt: i + 1 });
@@ -558,7 +575,7 @@ export async function reattachSandbox(
   c: OpenShellConfig,
   host: HostRecord,
   log?: HostLog,
-  stage?: string,
+  push?: () => Promise<string[]>,
 ): Promise<Proc | null> {
   if (host.offset === undefined) return null;
   const name = sandboxName(host.sessionId);
@@ -573,7 +590,7 @@ export async function reattachSandbox(
     if (i >= 3) throw new SandboxUnreachable(`sandbox ${name} did not answer`);
     await new Promise((r) => setTimeout(r, 1000 * i));
   }
-  return new SandboxProc({ config: c, host, log, stage });
+  return new SandboxProc({ config: c, host, log, push });
 }
 
 /** Delete a session's sandbox (the session was deleted). Failures are logged: an orphan sandbox is not worth failing the API call. */

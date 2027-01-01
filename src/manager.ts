@@ -11,7 +11,7 @@ import {
   remotePromptFile,
   startSandbox,
 } from './sandbox.ts';
-import { SANDBOX_FILE_HINT, inPath, outPath, stageDir } from './sandbox-files.ts';
+import { SANDBOX_FILE_HINT, inPath, outPath, pushStaged, safeName, stageDir, stageLocal } from './sandbox-files.ts';
 import { MODEL_RE, type Config } from './config.ts';
 import {
   hostLogPath,
@@ -222,7 +222,7 @@ export class Manager {
         },
         prompt,
         log: this.hostLog(s),
-        stage: stageDir(this.o.stateDir, s.rec.sessionId),
+        push: this.pusher(s, config.openshell),
       });
     }
     const dir = path.join(stateDir, 'prompts');
@@ -327,7 +327,7 @@ export class Manager {
       const oc = this.o.config.openshell;
       proc =
         isSandboxHost(host) && oc
-          ? await reattachSandbox(oc, host, this.hostLog(s), stageDir(this.o.stateDir, s.rec.sessionId))
+          ? await reattachSandbox(oc, host, this.hostLog(s), this.pusher(s, oc))
           : await reattachHost(this.o.stateDir, host, this.o.owner, this.hostLog(s));
     } catch (e) {
       // Unknown, not gone: keep the host record; the next start (or settle) tries again.
@@ -474,13 +474,21 @@ export class Manager {
     }
   }
 
-  /** An attachment of a sandbox session is a path the upload route returned (sandbox-files.ts), never a runner path. */
-  private sandboxIn(p: unknown): string {
+  /**
+   * An attachment of a sandbox session: a path the upload route returned, or (a hub that predates the upload route) a file of the
+   * runner's own filesystem inside the path policy, which is copied to the staging folder. Anything else is unusable: never a 400.
+   */
+  private sandboxAttachment(s: Session, a: unknown): string {
     try {
-      return inPath(p);
+      return inPath(a);
     } catch {
-      throw new RunnerError(400, 'path not allowed');
+      return stageLocal(this.o.stateDir, s.rec.sessionId, this.canon(a, 'file', 'attachment'));
     }
+  }
+
+  private pusher(s: Session, oc: NonNullable<Config['openshell']>): () => Promise<string[]> {
+    const dir = stageDir(this.o.stateDir, s.rec.sessionId);
+    return () => pushStaged(oc, s.rec.sessionId, dir, this.hostLog(s));
   }
 
   /** Create or update the mapping for `key`. Returns the session and whether it was created. */
@@ -591,8 +599,19 @@ export class Manager {
       if (b.attachments.length > MAX_ATTACHMENTS)
         throw new RunnerError(400, `too many attachments (max ${MAX_ATTACHMENTS})`);
       const sandbox = this.o.config.backend === 'openshell';
-      const files = b.attachments.map((a) => (sandbox ? this.sandboxIn(a) : this.canon(a, 'file', 'attachment')));
+      const files: string[] = [];
+      const missing: string[] = [];
+      for (const a of b.attachments) {
+        try {
+          files.push(sandbox ? this.sandboxAttachment(s, a) : this.canon(a, 'file', 'attachment'));
+        } catch (e) {
+          if (!sandbox) throw e;
+          missing.push(typeof a === 'string' ? safeName(a) : '(not a path)'); // a sandbox session loses the file, not the message
+          this.o.logger.write('warn', 'attachment unavailable', { key, sessionId: s.rec.sessionId });
+        }
+      }
       if (files.length) text += `\n\nAttached files (you may read them):\n${files.map((f) => `- ${f}`).join('\n')}`;
+      if (missing.length) text += `\n\nAttached files not available: ${missing.join(', ')}`;
     }
     s.rec.lastUserMessageAt = new Date().toISOString();
     // A failed delivery (launch error) is queued like a message that found no slot: nothing is dropped.

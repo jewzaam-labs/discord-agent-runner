@@ -172,6 +172,7 @@ if (script.startsWith('#dar:start')) {
 } else if (cmd[0] === 'sh' && cmd[2]?.startsWith('mkdir -p')) {
   const chunks: Buffer[] = [];
   process.stdin.on('data', (d: Buffer) => chunks.push(d));
+  if (process.env.FAKE_OS_PUSH_FAIL && (cmd[4] ?? '').startsWith('/sandbox/in/')) process.exit(1); // an unpushable staged file
   process.stdin.on('end', () => {
     const f = path.join(dir, 'files', cmd[4] ?? '');
     fs.mkdirSync(path.dirname(f), { recursive: true });
