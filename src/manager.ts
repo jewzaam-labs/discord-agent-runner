@@ -11,6 +11,7 @@ import {
   remotePromptFile,
   startSandbox,
 } from './sandbox.ts';
+import { SANDBOX_FILE_HINT, inPath, outPath, stageDir } from './sandbox-files.ts';
 import { MODEL_RE, type Config } from './config.ts';
 import {
   hostLogPath,
@@ -72,7 +73,8 @@ export class Manager {
       hostNote: (s, label, detail) => void this.hostNote(s, label, detail),
       checkFile: (p) => {
         try {
-          return { ok: true, path: o.policy.canonical(p, 'file') };
+          // a sandbox session's file lives in the sandbox: a lexical check here, the hub fetches the bytes (sandbox-files.ts)
+          return { ok: true, path: o.config.backend === 'openshell' ? outPath(p) : o.policy.canonical(p, 'file') };
         } catch (e) {
           return { ok: false, reason: (e as Error).message };
         }
@@ -227,6 +229,7 @@ export class Manager {
         },
         prompt,
         log: this.hostLog(s),
+        stage: stageDir(this.o.stateDir, s.rec.sessionId),
       });
     }
     const dir = path.join(stateDir, 'prompts');
@@ -267,7 +270,7 @@ export class Manager {
   }
 
   private promptText(s: Session): string {
-    return [s.rec.appendSystemPrompt, FILE_HINT].filter(Boolean).join('\n\n');
+    return [s.rec.appendSystemPrompt, SANDBOX_FILE_HINT].filter(Boolean).join('\n\n');
   }
 
   private promptFile(sessionId: string): string {
@@ -331,7 +334,7 @@ export class Manager {
       const oc = this.o.config.openshell;
       proc =
         isSandboxHost(host) && oc
-          ? await reattachSandbox(oc, host, this.hostLog(s))
+          ? await reattachSandbox(oc, host, this.hostLog(s), stageDir(this.o.stateDir, s.rec.sessionId))
           : await reattachHost(this.o.stateDir, host, this.o.owner, this.hostLog(s));
     } catch (e) {
       // Unknown, not gone: keep the host record; the next start (or settle) tries again.
@@ -478,6 +481,15 @@ export class Manager {
     }
   }
 
+  /** An attachment of a sandbox session is a path the upload route returned (sandbox-files.ts), never a runner path. */
+  private sandboxIn(p: unknown): string {
+    try {
+      return inPath(p);
+    } catch {
+      throw new RunnerError(400, 'path not allowed');
+    }
+  }
+
   /** Create or update the mapping for `key`. Returns the session and whether it was created. */
   put(key: string, body: unknown): { session: Session; created: boolean } {
     if (!isSessionKey(key)) throw new RunnerError(400, 'invalid key');
@@ -585,7 +597,8 @@ export class Manager {
       if (!Array.isArray(b.attachments)) throw new RunnerError(400, 'attachments must be an array of paths');
       if (b.attachments.length > MAX_ATTACHMENTS)
         throw new RunnerError(400, `too many attachments (max ${MAX_ATTACHMENTS})`);
-      const files = b.attachments.map((a) => this.canon(a, 'file', 'attachment'));
+      const sandbox = this.o.config.backend === 'openshell';
+      const files = b.attachments.map((a) => (sandbox ? this.sandboxIn(a) : this.canon(a, 'file', 'attachment')));
       if (files.length) text += `\n\nAttached files (you may read them):\n${files.map((f) => `- ${f}`).join('\n')}`;
     }
     s.rec.lastUserMessageAt = new Date().toISOString();
@@ -647,6 +660,11 @@ export class Manager {
     if (this.o.config.backend === 'openshell' && this.o.config.openshell)
       void deleteSandbox(this.o.config.openshell, s.rec.sessionId, log);
     removeHostFiles(this.o.stateDir, s.rec.sessionId, undefined, log);
+    try {
+      fs.rmSync(stageDir(this.o.stateDir, s.rec.sessionId), { recursive: true, force: true });
+    } catch (e) {
+      log('cannot remove staged uploads', { detail: (e as Error).message });
+    }
     for (const f of [this.promptFile(s.rec.sessionId), hostLogPath(this.o.stateDir, s.rec.sessionId)])
       rmQuiet(f, (m) => log(m, {}));
   }

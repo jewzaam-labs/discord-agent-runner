@@ -7,6 +7,7 @@ import type { Manager } from './manager.ts';
 import { isSessionKey } from './ids.ts';
 import { RunnerError } from './paths.ts';
 import type { EventStore, RunnerEvent } from './store.ts';
+import { fetchFile, stageUpload } from './sandbox-files.ts';
 
 export interface ServerOptions {
   config: Config;
@@ -197,6 +198,7 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
         version: o.version,
         live: manager.liveCount,
         cap: o.config.cap,
+        files: o.config.backend === 'openshell',
         sseDropped,
       });
     }
@@ -209,6 +211,27 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
 
     if (url.pathname === '/v1/events' && method === 'GET') return events(req, res, url);
     if (url.pathname === '/v1/sessions' && method === 'GET') return send(res, 200, manager.list());
+
+    // Files of a sandbox session (sandbox-files.ts): byte bodies, so outside the JSON routes below. Other backends: not found.
+    const fm = /^\/v1\/sessions\/([^/]+)\/(file|upload)$/.exec(url.pathname);
+    if (
+      fm &&
+      o.config.backend === 'openshell' &&
+      o.config.openshell &&
+      (fm[2] === 'file' ? method === 'GET' : method === 'PUT')
+    ) {
+      let k = '';
+      try {
+        k = decodeURIComponent(fm[1] ?? '');
+      } catch {
+        /* invalid below */
+      }
+      if (!isSessionKey(k)) return send(res, 400, { error: 'invalid key' });
+      const sessionId = manager.get(k).rec.sessionId;
+      if (fm[2] === 'file') return fetchFile(o.config.openshell, sessionId, url.searchParams.get('path') ?? '', res);
+      const p = await stageUpload(manager.o.stateDir, sessionId, url.searchParams.get('name') ?? '', req);
+      return send(res, 201, { path: p });
+    }
 
     const m = /^\/v1\/sessions\/([^/]+)(?:\/([a-z]+))?$/.exec(url.pathname);
     // own properties only: a path word such as "constructor" must not resolve to an inherited member

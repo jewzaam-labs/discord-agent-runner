@@ -39,6 +39,12 @@ describe('auth and health', () => {
     assert.equal(full.json.cap, 2);
     assert.equal(typeof full.json.version, 'string');
     assert.equal(typeof full.json.live, 'number');
+    assert.equal(full.json.files, false, 'the local backend moves no sandbox files');
+  });
+
+  test('the sandbox file routes do not exist on the local backend', async () => {
+    assert.equal((await h.api('GET', '/v1/sessions/x/file?path=%2Fsandbox%2Fout%2Fa.txt')).status, 404);
+    assert.equal((await h.api('PUT', '/v1/sessions/x/upload?name=a.txt')).status, 404);
   });
 
   test('everything else needs the token', async () => {
