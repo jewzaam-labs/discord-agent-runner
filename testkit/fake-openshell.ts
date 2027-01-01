@@ -150,6 +150,22 @@ if (script.startsWith('#dar:start')) {
       clearInterval(timer);
     }
   }, 20);
+} else if (script.startsWith('#dar:file')) {
+  // emulates FETCH (src/sandbox-files.ts): exit 3 missing, 4 outside the roots, 5 not a regular file, 7 empty; prints base64
+  const [p = '', ...roots] = cmd.slice(4);
+  const base = fs.realpathSync(path.join(dir, 'files'));
+  let real: string;
+  try {
+    real = fs.realpathSync(path.join(base, p));
+  } catch {
+    process.exit(3);
+  }
+  const f = '/' + path.relative(base, real).split(path.sep).join('/');
+  if (!roots.some((r) => f.startsWith(r + '/'))) process.exit(4);
+  if (!fs.statSync(real).isFile()) process.exit(5);
+  const b = fs.readFileSync(real);
+  if (!b.length) process.exit(7);
+  process.stdout.write(b.toString('base64'));
 } else if (cmd[0] === 'tail' || cmd[0] === 'cat') {
   const b = fs.readFileSync(path.join(dir, 'files', cmd.at(-1) ?? ''));
   process.stdout.write(cmd[0] === 'tail' ? b.subarray(Number((cmd[2] ?? '+1').slice(1)) - 1) : b);

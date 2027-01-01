@@ -17,6 +17,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { LocalModelConfig, OpenShellConfig } from './config.ts';
 import { SANDBOX_PIPE, type HostLog, type HostRecord, type Proc } from './host-client.ts';
 import { isSafeName } from './ids.ts';
+import { pushStaged } from './sandbox-files.ts';
 
 /** `dar-` + 15 hex of sha256(session id): 19 chars, the OpenShell 0.1.13 name limit; lowercase alnum and hyphen; stable per session. */
 export const sandboxName = (sessionId: string): string =>
@@ -76,8 +77,18 @@ true`;
 const SEND = `#dar:send
 cat 1<>"$1/in"`;
 
+/** Runs inside the sandbox: `sh -c FETCH sh <path> <root>...`. Exit 3 missing, 4 outside the roots, 5 not a regular file, 7 empty. Prints base64. */
+export const FETCH = `#dar:file
+p=$1; shift
+f=$(realpath -e -- "$p" 2>/dev/null) || exit 3
+ok=1; for r in "$@"; do case "$f" in "$r"/*) ok=0;; esac; done
+[ "$ok" -eq 0 ] || exit 4
+[ -f "$f" ] || exit 5
+[ -s "$f" ] || exit 7
+base64 -w0 <"$f"`;
+
 /** The remote scripts, exported for the real-shell test (test/sandbox-scripts.test.ts). */
-export const REMOTE_SCRIPTS = { START, STATUS, WATCH, KILL, SEND };
+export const REMOTE_SCRIPTS = { START, STATUS, WATCH, KILL, SEND, FETCH };
 
 /**
  * What every sandbox is created with when `openshell.local` is set: the providers of both backends and a policy that allows both, so a live
@@ -169,12 +180,12 @@ function cli(c: OpenShellConfig, args: string[], timeoutMs: number, input = ''):
   });
 }
 
-const cliEnv = (c: OpenShellConfig): NodeJS.ProcessEnv => ({
+export const cliEnv = (c: OpenShellConfig): NodeJS.ProcessEnv => ({
   ...process.env,
   ...(c.workspace ? { OPENSHELL_WORKSPACE: c.workspace } : {}),
 });
 
-const execArgs = (name: string, env: string[], cmd: string[]): string[] => [
+export const execArgs = (name: string, env: string[], cmd: string[]): string[] => [
   'sandbox',
   'exec',
   '-n',
@@ -184,7 +195,7 @@ const execArgs = (name: string, env: string[], cmd: string[]): string[] => [
   '--',
   ...cmd,
 ];
-const sh = (script: string, ...args: string[]): string[] => ['sh', '-c', script, 'sh', ...args];
+export const sh = (script: string, ...args: string[]): string[] => ['sh', '-c', script, 'sh', ...args];
 
 export type RemoteStatus =
   { state: 'alive' } | { state: 'exit'; code: number } | { state: 'none' } | { state: 'error' };
@@ -215,12 +226,15 @@ export interface SandboxStart {
   /** Content of the system prompt file; written into the sandbox at remotePromptFile(sessionId). */
   prompt: string;
   log?: HostLog;
+  /** Runner-side folder of files the user sent (sandbox-files.ts): pushed into /sandbox/in before the next message. */
+  stage?: string;
 }
 
 interface Attach {
   config: OpenShellConfig;
   host: HostRecord;
   log?: HostLog;
+  stage?: string;
 }
 
 export class SandboxProc extends EventEmitter implements Proc {
@@ -236,6 +250,7 @@ export class SandboxProc extends EventEmitter implements Proc {
   private name: string;
   private sessionId: string;
   private log?: HostLog;
+  private stage?: string;
   private pos = 0; // bytes of out.log received (a partial line included): where an in-process re-open continues
   private dec = new StringDecoder('utf8');
   private scanBuf = '';
@@ -248,6 +263,7 @@ export class SandboxProc extends EventEmitter implements Proc {
       this.o = null;
       this.c = o.config;
       this.log = o.log;
+      this.stage = o.stage;
       this.host = o.host;
       this.sessionId = o.host.sessionId;
       this.name = sandboxName(this.sessionId);
@@ -265,6 +281,7 @@ export class SandboxProc extends EventEmitter implements Proc {
     this.o = o;
     this.c = o.config;
     this.log = o.log;
+    this.stage = o.stage;
     this.sessionId = o.sessionId;
     this.name = sandboxName(o.sessionId);
     this.host = {
@@ -335,7 +352,17 @@ export class SandboxProc extends EventEmitter implements Proc {
     }
     const w = await cli(
       c,
-      execArgs(this.name, [], ['sh', '-c', 'mkdir -p /sandbox/.dar && cat > "$1"', 'sh', remotePromptFile(sessionId)]),
+      execArgs(
+        this.name,
+        [],
+        [
+          'sh',
+          '-c',
+          'mkdir -p /sandbox/.dar /sandbox/out /sandbox/in && cat > "$1"',
+          'sh',
+          remotePromptFile(sessionId),
+        ],
+      ),
       SHORT_MS,
       o.prompt,
     );
@@ -471,6 +498,13 @@ export class SandboxProc extends EventEmitter implements Proc {
   private send(s: string): void {
     this.sends = this.sends.then(async () => {
       for (let i = 0; i < 3 && !this.closed; i++) {
+        try {
+          if (this.stage) await pushStaged(this.c, this.sessionId, this.stage); // files the user sent go in before the message that names them
+        } catch (e) {
+          this.log?.('pushing files into the sandbox failed', { sandbox: this.name, detail: (e as Error).message });
+          await new Promise((x) => setTimeout(x, 1000));
+          continue;
+        }
         const r = await cli(this.c, execArgs(this.name, [], sh(SEND, remoteDir(this.sessionId))), SHORT_MS, s);
         if (r.code === 0) return;
         this.log?.('sending to the sandbox failed', { sandbox: this.name, exit: r.code, attempt: i + 1 });
@@ -520,7 +554,12 @@ export class SandboxUnreachable extends Error {}
  * reattach to (record from the exec-based backend, or the sandbox is gone). A claude that has ended meanwhile is still attached: its
  * unread log is replayed and it then closes with its exit code.
  */
-export async function reattachSandbox(c: OpenShellConfig, host: HostRecord, log?: HostLog): Promise<Proc | null> {
+export async function reattachSandbox(
+  c: OpenShellConfig,
+  host: HostRecord,
+  log?: HostLog,
+  stage?: string,
+): Promise<Proc | null> {
   if (host.offset === undefined) return null;
   const name = sandboxName(host.sessionId);
   for (let i = 1; ; i++) {
@@ -534,7 +573,7 @@ export async function reattachSandbox(c: OpenShellConfig, host: HostRecord, log?
     if (i >= 3) throw new SandboxUnreachable(`sandbox ${name} did not answer`);
     await new Promise((r) => setTimeout(r, 1000 * i));
   }
-  return new SandboxProc({ config: c, host, log });
+  return new SandboxProc({ config: c, host, log, stage });
 }
 
 /** Delete a session's sandbox (the session was deleted). Failures are logged: an orphan sandbox is not worth failing the API call. */

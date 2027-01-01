@@ -1,6 +1,7 @@
 // The openshell backend end to end: a real runner, the fake claude, and a fake `openshell` CLI (testkit/fake-openshell.ts).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
@@ -350,4 +351,126 @@ test('a refused sandbox create puts the CLI reason in runner.log', async () => {
   } finally {
     delete process.env.FAKE_OS_CREATE_FAIL;
   }
+});
+
+// ---- files in and out of the sandbox (src/sandbox-files.ts)
+
+const rawApi = (method: string, url: string, body?: Buffer): Promise<{ status: number; body: Buffer }> =>
+  new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: h.runner.port,
+        method,
+        path: url,
+        headers: { authorization: `Bearer ${h.runner.token}` },
+      },
+      (res) => {
+        const parts: Buffer[] = [];
+        res.on('data', (c: Buffer) => parts.push(c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(parts) }));
+        res.on('aborted', () => reject(new Error('aborted')));
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+const sbFile = async (key: string, rel: string): Promise<string> => {
+  const f = path.join(osState, sandboxName(await sidOf(key)), 'files', rel);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  return f;
+};
+const getFile = (key: string, p: string) => rawApi('GET', `/v1/sessions/${key}/file?path=${encodeURIComponent(p)}`);
+
+test('health says the runner moves sandbox files', async () => {
+  assert.equal((await h.api('GET', '/v1/health')).json.files, true);
+  assert.equal(
+    (await h.api('GET', '/v1/health', undefined, null)).json.files,
+    undefined,
+    'nothing but ok without a token',
+  );
+});
+
+test('out: a [[file:]] path inside /sandbox/out becomes assistant.file; other paths and types are refused', async () => {
+  await newSession(h, 'f1');
+  const sse = await h.sse();
+  await say('f1', 'FILE /sandbox/out/../out/shot.png');
+  await say('f1', 'FILE /etc/hostname.txt');
+  await say('f1', 'FILE /sandbox/out/tool.exe');
+  await say('f1', 'FILE /sandbox/../etc/x.txt');
+  await waitUntil(() => sse.events.filter((e) => e.key === 'f1' && e.type === 'turn.finished').length === 4);
+  const mine = sse.events.filter((e) => e.key === 'f1');
+  assert.deepEqual(
+    mine.filter((e) => e.type === 'assistant.file').map((e) => (e as { path?: string }).path),
+    ['/sandbox/out/shot.png'],
+  );
+  assert.equal(mine.filter((e) => e.type === 'file.refused').length, 3);
+  sse.close();
+});
+
+test('out: GET file streams the bytes of a file under /sandbox/out and /tmp, any size', async () => {
+  await newSession(h, 'f2');
+  await say('f2', 'remember x');
+  await waitUntil(async () => (await state('f2')) === 'stopped');
+  const big = Buffer.alloc(6 * 1024 * 1024 + 3, 0x5a);
+  big[0] = 0;
+  big[big.length - 1] = 255;
+  fs.writeFileSync(await sbFile('f2', 'sandbox/out/big.zip'), big);
+  fs.writeFileSync(await sbFile('f2', 'tmp/t.png'), Buffer.from([137, 80, 78, 71, 0, 1, 2]));
+  const r = await getFile('f2', '/sandbox/out/big.zip');
+  assert.equal(r.status, 200);
+  assert.ok(r.body.equals(big), 'no size limit of the runner: a big file arrives whole');
+  assert.deepEqual([...(await getFile('f2', '/tmp/t.png')).body], [137, 80, 78, 71, 0, 1, 2]);
+});
+
+test('out: GET file refuses missing, outside, wrong type, empty, directory and symlink-escape paths', async () => {
+  await newSession(h, 'f3');
+  await say('f3', 'remember x');
+  await waitUntil(async () => (await state('f3')) === 'stopped');
+  fs.writeFileSync(await sbFile('f3', 'sandbox/secret.txt'), 'token');
+  fs.writeFileSync(await sbFile('f3', 'sandbox/out/e.txt'), '');
+  fs.mkdirSync(await sbFile('f3', 'sandbox/out/d.txt'));
+  let link = true;
+  try {
+    fs.symlinkSync('../secret.txt', await sbFile('f3', 'sandbox/out/link.txt'));
+  } catch {
+    link = false; // no symlink right on this machine
+  }
+  assert.equal((await getFile('f3', '/sandbox/out/none.txt')).status, 404);
+  assert.equal((await getFile('f3', '/sandbox/secret.txt')).status, 400);
+  assert.equal((await getFile('f3', '/sandbox/out/../secret.txt')).status, 400);
+  assert.equal((await getFile('f3', '/sandbox/out/a.exe')).status, 400);
+  assert.equal((await getFile('f3', 'relative.txt')).status, 400);
+  assert.equal((await getFile('f3', '/sandbox/out/e.txt')).status, 400);
+  assert.equal((await getFile('f3', '/sandbox/out/d.txt')).status, 400);
+  if (link) {
+    const r = await getFile('f3', '/sandbox/out/link.txt');
+    assert.equal(r.status, 400, 'a symlink that leaves the allowed folders is refused');
+    assert.ok(!r.body.includes('token'));
+  }
+  assert.equal((await getFile('nokey', '/sandbox/out/a.txt')).status, 404);
+});
+
+test('in: an upload of any type or size is staged, pushed into /sandbox/in before the message, and named to the session', async () => {
+  await newSession(h, 'u1');
+  const sse = await h.sse();
+  const data = Buffer.alloc(5 * 1024 * 1024, 7); // over the 4 MiB JSON body limit, and an odd type
+  const up = await rawApi('PUT', '/v1/sessions/u1/upload?name=' + encodeURIComponent('..\\..\\evil name.exe'), data);
+  assert.equal(up.status, 201);
+  const p = JSON.parse(up.body.toString()).path as string;
+  assert.match(p, /^\/sandbox\/in\/[0-9a-f]{8}-evil_name\.exe$/);
+  const m = await h.api('POST', '/v1/sessions/u1/messages', { text: 'remember blue', attachments: [p] });
+  assert.equal(m.status, 202);
+  await sse.waitFor((e) => e.key === 'u1' && e.type === 'turn.finished');
+  sse.close();
+  const sid = await sidOf('u1');
+  const landed = path.join(osState, sandboxName(sid), 'files', p);
+  assert.ok(fs.readFileSync(landed).equals(data));
+  assert.deepEqual(fs.readdirSync(path.join(h.stateDir, 'in', sid)), [], 'the staged copy is gone once pushed');
+});
+
+test('in: an attachment that is not a path of the upload route is refused', async () => {
+  await newSession(h, 'u2');
+  for (const a of ['/etc/passwd', '/sandbox/in/../x', '/sandbox/in/', '/sandbox/in/a/b', 'C:\\x.txt'])
+    assert.equal((await h.api('POST', '/v1/sessions/u2/messages', { text: 'hi', attachments: [a] })).status, 400, a);
 });

@@ -56,3 +56,39 @@ test('start, send, status, watch and kill scripts work in a real shell', { skip 
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test(
+  'file script: prints base64 of a regular file under the roots, refuses the rest with distinct exit codes',
+  { skip: !have('realpath') || !have('base64') },
+  () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dar-fetch-'));
+    const posix = (p: string) => spawnSync('sh', ['-c', 'realpath "$1"', 'sh', p], { encoding: 'utf8' }).stdout.trim();
+    try {
+      const out = path.join(tmp, 'out');
+      fs.mkdirSync(path.join(out, 'sub'), { recursive: true });
+      fs.writeFileSync(path.join(tmp, 'secret.txt'), 'token');
+      fs.writeFileSync(path.join(out, 'a.png'), Buffer.from([0, 1, 2, 250, 251]));
+      fs.writeFileSync(path.join(out, 'sub', 'empty.txt'), '');
+      const root = posix(out);
+      const run = (p: string) =>
+        spawnSync('sh', ['-c', REMOTE_SCRIPTS.FETCH, 'sh', p, root], { encoding: 'utf8', timeout: 20000 });
+      const ok = run(`${root}/a.png`);
+      assert.equal(ok.status, 0);
+      assert.deepEqual([...Buffer.from(ok.stdout, 'base64')], [0, 1, 2, 250, 251]);
+      assert.equal(run(`${root}/none.png`).status, 3);
+      assert.equal(run(`${root}/../secret.txt`).status, 4, 'dot-dot resolves out of the root');
+      assert.equal(run(`${root}/sub`).status, 5, 'a directory');
+      assert.equal(run(`${root}/sub/empty.txt`).status, 7);
+      assert.equal(run(`${root}-evil/x`).status, 3);
+      if (process.platform === 'linux') {
+        fs.symlinkSync(path.join(tmp, 'secret.txt'), path.join(out, 'link.txt'));
+        fs.symlinkSync(tmp, path.join(out, 'dir'));
+        assert.equal(run(`${root}/link.txt`).status, 4, 'a symlink to a file outside the root');
+        assert.equal(run(`${root}/dir/secret.txt`).status, 4, 'a symlinked folder that leaves the root');
+        assert.equal(run(`${root}/link.txt`).stdout, '', 'nothing is printed for a refusal');
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  },
+);
