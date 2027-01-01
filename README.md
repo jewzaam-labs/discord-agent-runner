@@ -73,6 +73,10 @@ curl -N -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8420/v1/events?since
 - Prove it on the cluster: `make runner-restart-test` in setup-k3s (starts a session, restarts the runner pod mid-turn, expects the turn to finish and a follow-up to work).
 - Unverified on a cluster: that `sandbox exec` streams the stdout of a long `tail -f`, that detached `setsid`/`nohup` children outlive their exec, and that `sandbox upload <dir> <dir>` puts the directory's files under the destination.
 
+### Tools in a sandbox
+
+The sandbox is non-root with no Linux capabilities and `no_new_privs` (OpenShell rejects root; there is no `sudo` and no `apt install`), so the image (`Containerfile`) carries the toolchain of project gates: git, gh, make, build-essential, python3 with pip/venv/pipx, node/npm, jq, curl, ripgrep, shellcheck, yamllint, ansible-core and ansible-lint (`/opt/tools`), and PowerShell (`pwsh`). More is installed at run time in user space under `/sandbox`: `pip install` (user site `/sandbox/.local`), `pipx`, `npm install -g` (prefix `/sandbox/.npm-global`), both bin directories are on `PATH`. The sandbox policy (setup-k3s) must allow the package registries and list the interpreters as network binaries.
+
 ### Local model sessions (`openshell.local`)
 
 `PUT /v1/sessions/<key>` with `"backend": "local"` (default `"claude"`) runs that session's Claude Code against a local model server (llama-server) instead of Anthropic. Needs `backend: openshell` and `openshell.local`: `baseUrl` (no `/v1`: Claude Code appends `/v1/messages`), `model` (the server's model id; it also replaces the PUT's `model`), `providers` (gateway providers added to every sandbox next to `openshell.providers`, so a session can swap backend live), `keyEnv` (env var the key provider exposes as a placeholder, default `REVIEW_ORCHESTRATOR_AUTH_TOKEN_LOCAL`), optional `policy` (the policy of every sandbox when `local` is set: it must allow Anthropic and the server; default `openshell.policy`), `contextTokens` (default 131072, `CLAUDE_CODE_MAX_CONTEXT_TOKENS`), `autoCompactPct` (default 75, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`). Without `openshell.local` the PUT is refused with 400.
