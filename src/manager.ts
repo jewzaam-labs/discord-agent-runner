@@ -505,6 +505,8 @@ export class Manager {
 
     let sessionId = newSessionId();
     let started = false;
+    if (backend === 'local' && b.sessionId !== undefined)
+      throw new RunnerError(400, 'a local session cannot adopt a Claude transcript');
     if (b.sessionId !== undefined) {
       if (!isSessionId(b.sessionId)) throw new RunnerError(400, 'sessionId must be a lowercase UUID');
       for (const s of this.sessions.values())
@@ -515,8 +517,6 @@ export class Manager {
       sessionId = b.sessionId;
       started = true;
     }
-    if (backend === 'local' && b.sessionId !== undefined)
-      throw new RunnerError(400, 'a local session cannot adopt a Claude transcript');
     const rec: SessionRecord = {
       key,
       sessionId,
