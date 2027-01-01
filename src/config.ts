@@ -8,6 +8,24 @@ import { assertOwnerOnly, ensureOwnerDir, isWin, restrictToOwner } from './platf
 /** Model name: first char alphanumeric, so it can never read as a CLI flag. */
 export const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._[\]-]{0,63}$/;
 
+/** Sessions with `backend: "local"`: Claude Code pointed at a local model server (llama-server) instead of Anthropic. */
+export interface LocalModelConfig {
+  /** http(s) URL of the server, without `/v1`: Claude Code appends `/v1/messages`. */
+  baseUrl: string;
+  /** Model id the server knows (a llama-server preset); also the --model of the session. */
+  model: string;
+  /** Gateway providers attached to a local session's sandbox (replaces `providers`: no Anthropic token). One of them holds the server key. */
+  providers: string[];
+  /** Env var the key provider exposes as a placeholder in the sandbox; the launch wrapper copies it to ANTHROPIC_AUTH_TOKEN. */
+  keyEnv: string;
+  /** Sandbox policy for local sessions (must allow the server); defaults to `openshell.policy`. */
+  policy?: string;
+  /** The server's real context window (CLAUDE_CODE_MAX_CONTEXT_TOKENS): Claude Code assumes 1M for a model id it does not know. */
+  contextTokens: number;
+  /** CLAUDE_AUTOCOMPACT_PCT_OVERRIDE. */
+  autoCompactPct: number;
+}
+
 /** Where Claude runs for the `openshell` backend: one OpenShell sandbox per session, started and driven through the CLI. */
 export interface OpenShellConfig {
   command: string;
@@ -24,6 +42,8 @@ export interface OpenShellConfig {
   rulesDir?: string;
   /** https URL of the hub, exported to each session as HUB_URL: the hub scripts in the sandbox call it instead of writing the hub's state folder. Not a credential (the token is a gateway provider). */
   hubUrl?: string;
+  /** Enables `backend: "local"` sessions; absent = the PUT is refused. */
+  local?: LocalModelConfig;
   /** Extra `sandbox create` arguments, e.g. ["--cpu", "2", "--memory", "4Gi"]. */
   createArgs: string[];
 }
@@ -83,7 +103,39 @@ const OPENSHELL_KEYS = [
   'createArgs',
   'rulesDir',
   'hubUrl',
+  'local',
 ];
+
+const LOCAL_KEYS = ['baseUrl', 'model', 'providers', 'keyEnv', 'policy', 'contextTokens', 'autoCompactPct'];
+
+function parseLocal(raw: unknown): LocalModelConfig {
+  const bad = (k: string, what: string) => {
+    throw new Error(`config.json: "openshell.local.${k}" must be ${what}`);
+  };
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+    throw new Error('config.json: "openshell.local" must be an object');
+  const unknown = Object.keys(raw).filter((k) => !LOCAL_KEYS.includes(k));
+  if (unknown.length) throw new Error(`config.json: unknown "openshell.local" key(s): ${unknown.join(', ')}`);
+  const o = {
+    providers: [],
+    keyEnv: 'REVIEW_ORCHESTRATOR_AUTH_TOKEN_LOCAL',
+    contextTokens: 131072,
+    autoCompactPct: 75,
+    ...raw,
+  } as Record<string, unknown>;
+  if (typeof o.baseUrl !== 'string' || !/^https?:\/\/[^\s/]+$/.test(o.baseUrl))
+    bad('baseUrl', 'an http(s) URL without a path');
+  if (typeof o.model !== 'string' || !MODEL_RE.test(o.model)) bad('model', 'a model name');
+  if (!isStrings(o.providers)) bad('providers', 'an array of strings');
+  if (typeof o.keyEnv !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(o.keyEnv))
+    bad('keyEnv', 'an environment variable name');
+  if (o.policy !== undefined && (typeof o.policy !== 'string' || !o.policy)) bad('policy', 'a non-empty string');
+  if (!Number.isInteger(o.contextTokens) || (o.contextTokens as number) < 8192)
+    bad('contextTokens', 'an integer >= 8192');
+  if (!Number.isInteger(o.autoCompactPct) || (o.autoCompactPct as number) < 1 || (o.autoCompactPct as number) > 100)
+    bad('autoCompactPct', 'an integer 1-100');
+  return o as unknown as LocalModelConfig;
+}
 
 function parseOpenShell(raw: unknown): OpenShellConfig {
   const bad = (k: string, what: string) => {
@@ -103,6 +155,7 @@ function parseOpenShell(raw: unknown): OpenShellConfig {
     if (o[k] !== undefined && (typeof o[k] !== 'string' || !o[k])) bad(k, 'a non-empty string');
   if (o.hubUrl !== undefined && (typeof o.hubUrl !== 'string' || !HTTPS_URL.test(o.hubUrl)))
     bad('hubUrl', 'an https URL');
+  if (o.local !== undefined) o.local = parseLocal(o.local);
   return o as unknown as OpenShellConfig;
 }
 

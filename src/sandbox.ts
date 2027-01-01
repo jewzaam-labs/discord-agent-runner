@@ -14,7 +14,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
-import type { OpenShellConfig } from './config.ts';
+import type { LocalModelConfig, OpenShellConfig } from './config.ts';
 import { SANDBOX_PIPE, type HostLog, type HostRecord, type Proc } from './host-client.ts';
 import { isSafeName } from './ids.ts';
 
@@ -78,6 +78,48 @@ cat 1<>"$1/in"`;
 
 /** The remote scripts, exported for the real-shell test (test/sandbox-scripts.test.ts). */
 export const REMOTE_SCRIPTS = { START, STATUS, WATCH, KILL, SEND };
+
+/** The sandbox's view of a session: the session's own providers and policy (a local session gets the local ones), same image and sizes. */
+export const forBackend = (c: OpenShellConfig, backend: 'claude' | 'local'): OpenShellConfig =>
+  backend === 'local' && c.local ? { ...c, providers: c.local.providers, policy: c.local.policy ?? c.policy } : c;
+
+/**
+ * Launch of a local-model session: the wrapper checks the server before claude starts, so a server that is off is a one-line stderr
+ * message (the hub shows it) instead of an API error buried in claude's output. It then puts the key provider's placeholder into
+ * ANTHROPIC_AUTH_TOKEN (the real key is put on the wire by the gateway; it is never in the sandbox) and drops the Claude OAuth placeholder.
+ * The health probe is node's fetch: the sandbox image has no curl. Tries 6 times, 5 s apart: the server may be waking.
+ */
+export const LOCAL_WRAPPER = `#dar:local
+u=$1; k=$2; shift 2
+i=0
+until node -e 'fetch(process.argv[1] + "/health", { signal: AbortSignal.timeout(5000) }).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))' "$u"; do
+  i=$((i+1))
+  [ $i -ge 6 ] && { echo "local model server $u is not reachable (is Bob on?); nothing was sent to Claude" >&2; exit 69; }
+  sleep "\${DAR_PROBE_SLEEP:-5}"
+done
+ANTHROPIC_AUTH_TOKEN=$(printenv "$k")
+[ -n "$ANTHROPIC_AUTH_TOKEN" ] || { echo "the key provider is not attached to this sandbox ($k is unset)" >&2; exit 70; }
+export ANTHROPIC_AUTH_TOKEN
+unset CLAUDE_CODE_OAUTH_TOKEN
+exec "$@"`;
+
+/** Command, arguments and extra environment that start claude against the local server. */
+export function localLaunch(l: LocalModelConfig, file: string, args: string[]) {
+  return {
+    file: 'sh',
+    args: ['-c', LOCAL_WRAPPER, 'sh', l.baseUrl, l.keyEnv, file, ...args],
+    env: {
+      ANTHROPIC_BASE_URL: l.baseUrl,
+      ANTHROPIC_MODEL: l.model,
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: l.model,
+      ANTHROPIC_DEFAULT_SONNET_MODEL: l.model,
+      ANTHROPIC_DEFAULT_OPUS_MODEL: l.model,
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(l.contextTokens),
+      CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(l.autoCompactPct),
+    },
+  };
+}
 
 /** Last bytes of CLI stderr for runner.log: credential-looking values masked, one line. The CLI text holds no conversation. */
 export const cliReason = (t: string, max = 300): string =>

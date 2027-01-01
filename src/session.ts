@@ -30,6 +30,8 @@ export interface SessionView {
   state: SessionState;
   question: Question | null;
   model: string;
+  /** Where the session's Claude Code talks to: Anthropic or the local model server. Fixed at creation. */
+  backend: 'claude' | 'local';
   cwd: string;
   live: boolean;
   background: number;
@@ -50,6 +52,8 @@ export interface SessionRecord {
   key: string;
   sessionId: string;
   model: string;
+  /** Absent in records written before the local backend existed: claude. */
+  backend?: 'claude' | 'local';
   cwd: string;
   appendSystemPrompt: string;
   started: boolean;
@@ -158,6 +162,7 @@ export class Session {
       state: this.state,
       question: this.question,
       model: r.model,
+      backend: r.backend ?? 'claude',
       cwd: r.cwd,
       live: this.live,
       background: this.bg,

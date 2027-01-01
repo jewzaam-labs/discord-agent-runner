@@ -73,6 +73,14 @@ curl -N -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8420/v1/events?since
 - Prove it on the cluster: `make runner-restart-test` in setup-k3s (starts a session, restarts the runner pod mid-turn, expects the turn to finish and a follow-up to work).
 - Unverified on a cluster: that `sandbox exec` streams the stdout of a long `tail -f`, that detached `setsid`/`nohup` children outlive their exec, and that `sandbox upload <dir> <dir>` puts the directory's files under the destination.
 
+### Local model sessions (`openshell.local`)
+
+`PUT /v1/sessions/<key>` with `"backend": "local"` (default `"claude"`) runs that session's Claude Code against a local model server (llama-server) instead of Anthropic. Needs `backend: openshell` and `openshell.local`: `baseUrl` (no `/v1`: Claude Code appends `/v1/messages`), `model` (the server's model id; it also replaces the PUT's `model`), `providers` (the gateway providers of a local sandbox; replaces `openshell.providers`, so no Claude token is attached), `keyEnv` (env var the key provider exposes as a placeholder, default `REVIEW_ORCHESTRATOR_AUTH_TOKEN_LOCAL`), optional `policy` (default `openshell.policy`), `contextTokens` (default 131072, `CLAUDE_CODE_MAX_CONTEXT_TOKENS`), `autoCompactPct` (default 75, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`). Without `openshell.local` the PUT is refused with 400.
+
+- Launch: Claude starts through a small `sh` wrapper (`LOCAL_WRAPPER` in `src/sandbox.ts`) that probes `<baseUrl>/health` (6 tries, 5 s apart), copies the placeholder in `keyEnv` to `ANTHROPIC_AUTH_TOKEN`, unsets `CLAUDE_CODE_OAUTH_TOKEN` and execs claude. The real key is put on the wire by the gateway provider; it is never in the sandbox or the runner. Server off: claude never starts and stderr says `local model server <url> is not reachable` (the session ends `exited`/`crashed` with that text). There is no fallback to Claude.
+- The backend is fixed when the session is created (the sandbox's providers and policy are set at `sandbox create`): a PUT that names another backend for an existing key is 409. `GET` views carry `backend`. Records written before this field are `claude`.
+- Not verified here: that `llama-server`'s `/v1/messages` carries everything Claude Code sends (the local-model runbook `docs/runbook/claude-code.md` was written from docs and source, not run), and that the gateway rewrites the placeholder on a plain-HTTP request from a `claude` process.
+
 ## Security model
 
 - **Token.** 32 CSPRNG bytes, base64url, created on first start in `token` (Linux mode `600`; Windows: inheritance removed, one grant for the current user). The runner refuses to start if the file, the config folder or the state folder is accessible to anyone else. Compared in constant time; never in URLs, logs or events. Only `GET /v1/health` works without it and then returns only `{"ok":true}` (`false` while shutting down).
