@@ -183,6 +183,13 @@ export class Manager {
       void this.o.logger.write('warn', msg, { key: s.key, sessionId: s.rec.sessionId, ...fields });
   }
 
+  /** A local-model session keeps claude's own auto-compact (it knows the real window, CLAUDE_AUTOCOMPACT_PCT_OVERRIDE): a big tool output inside one turn would pass the limit before the hub's post-turn compaction. Claude sessions: the hub compacts. */
+  private sandboxBaseEnv(s: Session): NodeJS.ProcessEnv {
+    const { config } = this.o;
+    const local = s.rec.backend === 'local';
+    return launchEnv({ disableAutoCompact: config.disableAutoCompact && !local }, {}, s.key);
+  }
+
   private launch(s: Session, resume: boolean): Proc {
     // sessions.json is not trusted for the work folder: the path policy may have been tightened since the session was made.
     // A refusal throws; Session.launch reports it as spawn_failed and starts nothing.
@@ -214,7 +221,7 @@ export class Manager {
         args: l.args,
         cwd: s.rec.cwd,
         env: {
-          ...(launchEnv(config, {}, s.key) as Record<string, string>),
+          ...(this.sandboxBaseEnv(s) as Record<string, string>),
           ...(config.openshell.hubUrl ? { HUB_URL: config.openshell.hubUrl } : {}),
           ...l.env,
         },

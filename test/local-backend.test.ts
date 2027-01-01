@@ -187,3 +187,15 @@ test('put: a live session that is not evictable (a background task is settling) 
   assert.throws(() => m.put('a', { cwd: dir, backend: 'local' }), /a turn is running/);
   assert.equal(s.rec.backend, undefined);
 });
+
+test('claude own auto-compact stays on for a local session only, also across a live swap', () => {
+  const { m, dir } = manager({ ...enabled, disableAutoCompact: true });
+  const { session: s } = m.put('a', { cwd: dir, model: 'opus' });
+  const env = () => (m as unknown as { sandboxBaseEnv(s: unknown): NodeJS.ProcessEnv }).sandboxBaseEnv(s);
+  assert.equal(env().DISABLE_AUTO_COMPACT, '1', 'claude session: the hub compacts');
+  m.put('a', { cwd: dir, backend: 'local' });
+  assert.equal(env().DISABLE_AUTO_COMPACT, undefined, 'local session: claude compacts itself');
+  assert.equal(localLaunch(osCfg(local).openshell!.local!, 'claude', []).env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, '75');
+  m.put('a', { cwd: dir, backend: 'claude' });
+  assert.equal(env().DISABLE_AUTO_COMPACT, '1', 'swapped back');
+});
