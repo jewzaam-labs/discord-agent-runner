@@ -153,7 +153,7 @@ test('put: a swap is refused while a turn runs and when the transcript does not 
   assert.equal(s.rec.backend, undefined, 'a refusal changes nothing');
   s.rec.contextTokens = 1000;
   s.rec.queue.push({ text: 'x' });
-  assert.throws(() => m.put('a', { cwd: dir, backend: 'local' }), /a turn is running/);
+  assert.throws(() => m.put('a', { cwd: dir, backend: 'local' }), /messages are waiting/);
   s.rec.queue.length = 0;
   (s as unknown as { turn: boolean }).turn = true;
   assert.throws(() => m.put('a', { cwd: dir, backend: 'local' }), /a turn is running/);
@@ -177,4 +177,13 @@ test('put: a local session with a sessionId is refused as such, before any trans
     () => m.put('b', { cwd: dir, backend: 'local', sessionId: '11111111-1111-4111-8111-111111111111' }),
     /cannot adopt/,
   );
+});
+
+test('put: a live session that is not evictable (a background task is settling) is not swapped', () => {
+  const { m, dir } = manager(enabled);
+  const { session: s } = m.put('a', { cwd: dir, model: 'opus' });
+  (s as unknown as { proc: object }).proc = {};
+  s.settling = true;
+  assert.throws(() => m.put('a', { cwd: dir, backend: 'local' }), /a turn is running/);
+  assert.equal(s.rec.backend, undefined);
 });
