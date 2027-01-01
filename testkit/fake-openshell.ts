@@ -2,13 +2,14 @@
 // env FAKE_OS_STATE: one folder per sandbox (files/ = its /sandbox, pids/ = running exec commands) plus calls.log, one JSON line per
 // call (args only, no stdin). FAKE_OS_CREATE_FAIL=1: `sandbox create` exits 1. The remote commands are recognised by shape:
 // `sandbox list` prints the names, `sandbox upload` copies a local folder into the sandbox's files/.
-// Remote scripts are recognised by their first line (#dar:start|status|watch|kill|send, see src/sandbox.ts) and emulated: start spawns a detached
+// Remote scripts are recognised by their first line (#dar:start|status|watch|kill|send|scrub, see src/sandbox.ts) and emulated: start spawns a detached
 // fake-supervisor.ts that owns the fake claude, so the claude outlives the exec and the runner like the real one. Also: pkill -f -- <id> |
 // tail -c +N <file> | cat <file> | sh -c 'mkdir -p ... && cat > "$1"' sh <file> (stdin -> file)
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PLACEHOLDER_ERE, PLACEHOLDER_REPLACEMENT } from '../src/scrub.ts';
 
 const a = process.argv.slice(2);
 const root = process.env.FAKE_OS_STATE ?? '.';
@@ -123,6 +124,25 @@ if (script.startsWith('#dar:start')) {
   const chunks: Buffer[] = [];
   process.stdin.on('data', (d: Buffer) => chunks.push(d));
   process.stdin.on('end', () => fs.appendFileSync(path.join(rdir(cmd[4] ?? ''), 'in'), Buffer.concat(chunks)));
+} else if (script.startsWith('#dar:scrub')) {
+  // the transcripts of session <id> under <sandbox>/.claude/projects: same pattern as the real script, one count per changed file
+  const id = cmd[4] ?? '';
+  const re = new RegExp(PLACEHOLDER_ERE, 'g');
+  const walk = (d: string): string[] =>
+    !fs.existsSync(d)
+      ? []
+      : fs
+          .readdirSync(d, { withFileTypes: true })
+          .flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
+  for (const f of walk(rdir('/sandbox/.claude/projects')).map((x) => x.split(path.sep).join('/'))) {
+    if (!f.endsWith('.jsonl') || !(f.endsWith(`/${id}.jsonl`) || f.includes(`/${id}/`))) continue;
+    const t = fs.readFileSync(f, 'utf8');
+    const n = t.match(re)?.length ?? 0;
+    if (n) {
+      fs.writeFileSync(f, t.replace(re, PLACEHOLDER_REPLACEMENT));
+      console.log(n);
+    }
+  }
 } else if (script.startsWith('#dar:kill')) {
   const sd = rdir(cmd[4] ?? '');
   if (alive(sd)) {

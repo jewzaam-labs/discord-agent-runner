@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { parseConfig } from '../src/config.ts';
 import { SandboxProc, cliReason, sandboxName } from '../src/sandbox.ts';
+import { ALIAS, MARK } from '../src/scrub.ts';
 import { EXT, OUT_ROOTS, SANDBOX_FILE_HINT, fetchFile, outPath, pushStaged } from '../src/sandbox-files.ts';
 import { newSession, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
 
@@ -648,4 +649,26 @@ else if(a.includes('#dar:status')){console.log('alive')}else if(a.includes('#dar
     proc.detach();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('a relaunch scrubs credential placeholders from the session transcript and logs it', async () => {
+  await newSession(h, 'o7');
+  await say('o7', 'hello');
+  await waitUntil(async () => (await state('o7')) === 'stopped');
+  const sid = await sidOf('o7');
+  const tf = path.join(osState, sandboxName(sid), 'files', 'sandbox', '.claude', 'projects', '-w', `${sid}.jsonl`);
+  fs.mkdirSync(path.dirname(tf), { recursive: true });
+  fs.writeFileSync(tf, `{"t":"GH_TOKEN=${MARK}GH_TOKEN"}\n{"t":"x-${ALIAS}HUB_TOKEN"}\n`);
+  await h.api('PUT', '/v1/sessions/o7', { model: 'opus' }); // relaunch with --resume
+  await say('o7', 'again');
+  const logged = () => /removed 2 credential placeholder\(s\)/.test(fs.readFileSync(h.runner.logger.file, 'utf8'));
+  await waitUntil(() => !/resolve/i.test(fs.readFileSync(tf, 'utf8')) && logged());
+  assert.equal(
+    fs.readFileSync(tf, 'utf8'),
+    '{"t":"GH_TOKEN=[redacted placeholder]"}\n{"t":"x-[redacted placeholder]"}\n',
+  );
+  assert.match(
+    fs.readFileSync(h.runner.logger.file, 'utf8'),
+    /removed 2 credential placeholder\(s\) from the conversation history/,
+  );
 });

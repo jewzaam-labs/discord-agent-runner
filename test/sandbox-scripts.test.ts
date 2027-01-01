@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { REMOTE_SCRIPTS } from '../src/sandbox.ts';
+import { ALIAS, MARK, PLACEHOLDER_ERE, scrubbedCount } from '../src/scrub.ts';
 
 const have = (c: string): boolean => spawnSync('sh', ['-c', `command -v ${c}`]).status === 0;
 const skip = !have('mkfifo') || !have('nohup') ? 'sh, mkfifo or nohup missing' : false;
@@ -87,6 +88,57 @@ test(
         assert.equal(run(`${root}/dir/secret.txt`).status, 4, 'a symlinked folder that leaves the root');
         assert.equal(run(`${root}/link.txt`).stdout, '', 'nothing is printed for a refusal');
       }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  },
+);
+
+test(
+  'scrub script replaces every placeholder in the session own transcripts only, and is idempotent',
+  { skip: !have('sed') || !have('grep') || !have('find') },
+  () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dar-scrub-'));
+    const proj = path.join(tmp, '.claude', 'projects', '-sandbox-work');
+    const sid = 'sess-1';
+    const put = (f: string, t: string) => {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, t);
+    };
+    const ph = `${MARK}GH_TOKEN`;
+    const mine = [
+      `{"a":"GH_TOKEN=${ph}\\nx"}`,
+      `{"b":"sk-ant-${ALIAS}ANTHROPIC_API_KEY and ${MARK}v3_HUB_TOKEN"}`,
+      `{"c":"\\n${ALIAS}K"}`,
+      '',
+    ].join('\n');
+    put(path.join(proj, `${sid}.jsonl`), mine);
+    put(path.join(proj, sid, 'subagents', 'a.jsonl'), `{"d":"${ph}"}\n`);
+    const other = `{"a":"${ph}"}\n`;
+    put(path.join(proj, 'sess-10.jsonl'), other);
+    const run = () =>
+      spawnSync('sh', ['-c', REMOTE_SCRIPTS.SCRUB, 'sh', sid], {
+        env: { ...process.env, HOME: tmp.split(path.sep).join('/') },
+        encoding: 'utf8',
+        timeout: 20000,
+      });
+    try {
+      const r = run();
+      assert.equal(r.status, 0);
+      assert.equal(scrubbedCount(r.stdout), 5);
+      const t = fs.readFileSync(path.join(proj, `${sid}.jsonl`), 'utf8');
+      assert.ok(!new RegExp(PLACEHOLDER_ERE).test(t));
+      assert.equal(
+        t
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as unknown).length,
+        3,
+        'still valid JSON lines',
+      );
+      assert.match(t, /GH_TOKEN=\[redacted placeholder\]\\nx/);
+      assert.equal(fs.readFileSync(path.join(proj, 'sess-10.jsonl'), 'utf8'), other, 'another session is untouched');
+      assert.equal(scrubbedCount(run().stdout), 0, 'second run changes nothing');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
