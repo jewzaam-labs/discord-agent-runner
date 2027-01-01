@@ -123,10 +123,13 @@ export const denyResponse = (id: string, message: string): string =>
 export const answerResponse = (id: string, questions: unknown, answers: Record<string, string>): string =>
   allowResponse(id, { questions, answers });
 
+/** Input tokens of one API call's usage (fresh + cache read + cache creation). */
+export const usageTokens = (usage: Msg | undefined): number =>
+  (usage?.input_tokens ?? 0) + (usage?.cache_read_input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0);
+
 /** Context percent: the LAST top-level API call's input usage over the model's window. The turn aggregate is inflated ~5x after tool use. */
 export function contextPercent(usage: Msg | undefined, window: unknown): number | null {
-  const tok =
-    (usage?.input_tokens ?? 0) + (usage?.cache_read_input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0);
+  const tok = usageTokens(usage);
   return tok > 0 && typeof window === 'number' && window > 0 ? (tok / window) * 100 : null;
 }
 

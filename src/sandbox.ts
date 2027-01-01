@@ -79,9 +79,15 @@ cat 1<>"$1/in"`;
 /** The remote scripts, exported for the real-shell test (test/sandbox-scripts.test.ts). */
 export const REMOTE_SCRIPTS = { START, STATUS, WATCH, KILL, SEND };
 
-/** The sandbox's view of a session: the session's own providers and policy (a local session gets the local ones), same image and sizes. */
-export const forBackend = (c: OpenShellConfig, backend: 'claude' | 'local'): OpenShellConfig =>
-  backend === 'local' && c.local ? { ...c, providers: c.local.providers, policy: c.local.policy ?? c.policy } : c;
+/**
+ * What every sandbox is created with when `openshell.local` is set: the providers of both backends and a policy that allows both, so a live
+ * session can swap backend (!model local / claude) without a new sandbox: the env of the launch decides which one claude uses.
+ * (OpenShell documents `sandbox provider attach` for a running sandbox, but the runner's CLI is 0.1.13 and that is unverified there.)
+ */
+export const sandboxConfig = (c: OpenShellConfig): OpenShellConfig =>
+  c.local
+    ? { ...c, providers: [...new Set([...c.providers, ...c.local.providers])], policy: c.local.policy ?? c.policy }
+    : c;
 
 /**
  * Launch of a local-model session: the wrapper checks the server before claude starts, so a server that is off is a one-line stderr
