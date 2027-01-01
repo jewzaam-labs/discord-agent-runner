@@ -17,6 +17,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { LocalModelConfig, OpenShellConfig } from './config.ts';
 import { SANDBOX_PIPE, type HostLog, type HostRecord, type Proc } from './host-client.ts';
 import { isSafeName } from './ids.ts';
+import { SCRUB, scrubbedCount } from './scrub.ts';
 
 /** `dar-` + 15 hex of sha256(session id): 19 chars, the OpenShell 0.1.13 name limit; lowercase alnum and hyphen; stable per session. */
 export const sandboxName = (sessionId: string): string =>
@@ -87,7 +88,7 @@ ok=1; for r in "$@"; do case "$f" in "$r"/*) ok=0;; esac; done
 base64 -w0 <"$f"`;
 
 /** The remote scripts, exported for the real-shell test (test/sandbox-scripts.test.ts). */
-export const REMOTE_SCRIPTS = { START, STATUS, WATCH, KILL, SEND, FETCH };
+export const REMOTE_SCRIPTS = { START, STATUS, WATCH, KILL, SEND, FETCH, SCRUB };
 
 /**
  * What every sandbox is created with when `openshell.local` is set: the providers of both backends and a policy that allows both, so a live
@@ -368,6 +369,8 @@ export class SandboxProc extends EventEmitter implements Proc {
       else if (st.state === 'none') await cli(c, execArgs(this.name, [], ['pkill', '-f', '--', sessionId]), SHORT_MS);
     }
     if (this.closed) return;
+    if (reused) await this.scrub();
+    if (this.closed) return;
     if (c.rulesDir) {
       const u = await cli(c, ['sandbox', 'upload', this.name, '--no-git-ignore', c.rulesDir, c.rulesDir], UPLOAD_MS);
       // Sessions run without rules rather than not at all; the log says so.
@@ -404,6 +407,19 @@ export class SandboxProc extends EventEmitter implements Proc {
     this.started = true;
     for (const q of this.queue.splice(0)) this.send(q);
     void this.follow();
+  }
+
+  /** Before a relaunch: remove credential placeholders from the session's transcript so the proxy accepts the resumed history. Never blocks the launch. */
+  private async scrub(): Promise<void> {
+    const r = await cli(this.c, execArgs(this.name, [], sh(SCRUB, this.sessionId)), SHORT_MS);
+    if (r.code !== 0)
+      return this.log?.('transcript scrub failed', { sandbox: this.name, exit: r.code, detail: cliReason(r.err, 200) });
+    const n = scrubbedCount(r.out);
+    if (n)
+      this.log?.(`removed ${n} credential placeholder(s) from the conversation history`, {
+        sandbox: this.name,
+        count: n,
+      });
   }
 
   /** Forward the log from the current position until claude has ended; re-open the tail when its exec drops while claude lives. */
