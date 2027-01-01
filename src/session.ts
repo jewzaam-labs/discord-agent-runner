@@ -1,5 +1,5 @@
 // One Claude Code session: the running/pending/stopped state machine over a Proc (a session host connection).
-import { errorReason, resultSummary, stderrSummary } from './log.ts';
+import { resultSummary, stderrSummary, turnReason } from './log.ts';
 import { randomUUID } from 'node:crypto';
 import {
   DLL_INIT,
@@ -433,7 +433,7 @@ export class Session {
       if (!this.launch(flag)) {
         // launch() reported spawn_failed; keep the messages for the next start and close the turn
         this.rec.queue.unshift(...msgs.map((text) => ({ text, redeliver: true as const }))); // already accepted once
-        const reason = errorReason(this.stderr, true);
+        const reason = turnReason('', this.stderr, 'error');
         this.deps.emit(this.key, 'turn.finished', { result: 'error', ...(reason && { reason }) });
         this.teardown(false);
         this.touch();
@@ -544,7 +544,7 @@ export class Session {
     let reason = '';
     if (isError) {
       const detail = typeof e.result === 'string' ? e.result : '';
-      reason = errorReason(detail) || errorReason(this.stderr, true) || errorReason(String(e.subtype ?? ''));
+      reason = turnReason(detail, this.stderr, e.subtype);
       this.log(
         'turn ended in error',
         { subtype: e.subtype, is_error: !!e.is_error, ...(detail && resultSummary(detail)), reason },

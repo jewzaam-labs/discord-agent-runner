@@ -25,18 +25,42 @@ export function resultSummary(text: string): { resultFirst: string; resultBytes:
   return { resultFirst: stderrFirst, resultBytes: stderrBytes };
 }
 
-/** One short line for the hub and runner.log (first line of a result, last line of stderr): credential-looking values masked, at most 200 chars. Pass an error text or stderr, never prompt content. */
+/** Second layer: mask credential-looking values in text that already passed the allowlist. */
+export function maskSecrets(t: string): string {
+  return t
+    .replace(/[\w-]{23,28}\.[\w-]{6,7}\.[\w-]{27,}/g, '***') // Discord bot token
+    .replace(/(:\/\/)[^\s/@]+@/g, '$1***@') // URL user:pass@
+    .replace(/\b(bearer|basic)\s+[\w.~+/=-]+/gi, '$1 ***')
+    .replace(/\b([\w-]*(?:key|token|secret|password|passwd|credential|auth)[\w-]*)\s*[=:]\s*\S+/gi, '$1=***')
+    .replace(/(sk-|ghp_|gho_|ghs_|ghu_|github_pat_|xox[bp]-)[\w-]+/g, '$1***')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '***')
+    .replace(/[A-Za-z0-9_-]{24,}/g, '***') // long base64url / hex runs
+    .replace(/\s+/g, ' ');
+}
+
+const API_ERROR = /API Error: \d{3}\b.*/;
+const LAUNCH_CLASS = /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN)\b/;
+
+/**
+ * The short reason for a failed turn, sent to the hub and runner.log. Allowlist first: only `API Error: <3 digits> <message>`
+ * (masked, at most 200 chars) or a known network error code passes; anything else is reduced to the result subtype class.
+ * Free text stays in the owner-only host log. `stderr` takes the last line of the text, a result the first.
+ */
 export function errorReason(text: string, last = false): string {
   const lines = text
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
-  return ((last ? lines.at(-1) : lines[0]) ?? '')
-    .replace(/(sk-|ghp_|gho_|ghs_|github_pat_)[\w-]+/g, '$1***')
-    .replace(/\b(bearer|basic)\s+[\w.~+/=-]+/gi, '$1 ***')
-    .replace(/[A-Za-z0-9_-]{32,}/g, '***')
-    .replace(/\s+/g, ' ')
-    .slice(0, 200);
+  const line = (last ? lines.at(-1) : lines[0]) ?? '';
+  const api = API_ERROR.exec(line)?.[0];
+  if (api) return maskSecrets(api).slice(0, 200);
+  return LAUNCH_CLASS.exec(line)?.[1] ?? '';
+}
+
+/** Reason for a turn error result: result text, else stderr, else the subtype class (`error` when it is not a plain `error_*` name). */
+export function turnReason(result: string, stderr: string, subtype: unknown): string {
+  const s = typeof subtype === 'string' && /^error_[a-z_]{1,60}$/.test(subtype) ? subtype : 'error';
+  return errorReason(result) || errorReason(stderr, true) || s;
 }
 
 const KEEP = 5;
