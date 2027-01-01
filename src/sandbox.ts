@@ -242,6 +242,14 @@ const unavailableNote = (names: string[]): string =>
   'Attached files not available (they could not be copied into the sandbox): ' +
   names.join(', ');
 
+function isUserLine(line: string): boolean {
+  try {
+    return (JSON.parse(line) as { type?: unknown }).type === 'user';
+  } catch {
+    return false;
+  }
+}
+
 /** A user message line (stream-json) with a note about unavailable files added to its text; anything else is sent unchanged. */
 function withNote(line: string, names: string[]): string {
   try {
@@ -514,12 +522,15 @@ export class SandboxProc extends EventEmitter implements Proc {
   /** Messages go through short execs, one after the other (order matters), each retried a few times. */
   private send(s: string): void {
     this.sends = this.sends.then(async () => {
-      // Files the user sent go in before the message that names them. A file that cannot go in is dropped and the model is told; the send goes on.
-      try {
-        const bad = (await this.push?.()) ?? [];
-        if (bad.length) s = withNote(s, bad);
-      } catch (e) {
-        this.log?.('pushing files into the sandbox failed', { sandbox: this.name, detail: (e as Error).message });
+      // Files the user sent go in before the user message that names them (an interrupt or an answer neither waits for a push nor carries
+      // the note: staged files stay for the next user message). A file that cannot go in is dropped and the model is told; the send goes on.
+      if (this.push && isUserLine(s)) {
+        try {
+          const bad = await this.push();
+          if (bad.length) s = withNote(s, bad);
+        } catch (e) {
+          this.log?.('pushing files into the sandbox failed', { sandbox: this.name, detail: (e as Error).message });
+        }
       }
       for (let i = 0; i < 3 && !this.closed; i++) {
         const r = await cli(this.c, execArgs(this.name, [], sh(SEND, remoteDir(this.sessionId))), SHORT_MS, s);

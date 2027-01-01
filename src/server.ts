@@ -228,7 +228,10 @@ export function createRunnerServer(o: ServerOptions): http.Server & { closeStrea
       }
       if (!isSessionKey(k)) return send(res, 400, { error: 'invalid key' });
       const sessionId = manager.get(k).rec.sessionId;
-      if (fm[2] === 'file') return fetchFile(o.config.openshell, sessionId, url.searchParams.get('path') ?? '', res);
+      if (fm[2] === 'file')
+        return fetchFile(o.config.openshell, sessionId, url.searchParams.get('path') ?? '', res, (msg, f) =>
+          manager.o.logger.write('warn', msg, { key: k, ...f }),
+        );
       const p = await stageUpload(manager.o.stateDir, sessionId, url.searchParams.get('name') ?? '', req);
       return send(res, 201, { path: p });
     }

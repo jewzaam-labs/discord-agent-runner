@@ -6,8 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { parseConfig } from '../src/config.ts';
-import { cliReason, sandboxName } from '../src/sandbox.ts';
-import { EXT, OUT_ROOTS, SANDBOX_FILE_HINT, outPath, pushStaged } from '../src/sandbox-files.ts';
+import { SandboxProc, cliReason, sandboxName } from '../src/sandbox.ts';
+import { EXT, OUT_ROOTS, SANDBOX_FILE_HINT, fetchFile, outPath, pushStaged } from '../src/sandbox-files.ts';
 import { newSession, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
 
 const FAKE_OS = fileURLToPath(new URL('../testkit/fake-openshell.ts', import.meta.url));
@@ -551,6 +551,101 @@ test('pushStaged: a file that keeps failing is dropped after bounded tries and n
     assert.deepEqual(await pushStaged(cfg(0), 'sid', dir, undefined, 5, 2), []);
     assert.deepEqual(fs.readdirSync(dir), ['.part-hidden']);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---- failures of the file paths are logged, and a push never delays a control line
+
+const nodeCli = (script: string) => ({
+  command: process.execPath,
+  argsPrefix: ['-e', script],
+  image: 'i',
+  providers: [],
+  createArgs: [],
+});
+const fetchVia = async (script: string) => {
+  const logs: { msg: string; f: Record<string, unknown> }[] = [];
+  const srv = http.createServer((_req, res) => {
+    fetchFile(nodeCli(script), 'sid', '/sandbox/out/a.png', res, (msg, f) => logs.push({ msg, f })).catch(
+      (e: { status?: number }) => {
+        res.writeHead(e.status ?? 500).end();
+      },
+    );
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as { port: number }).port;
+  const r = await new Promise<{ status: number; aborted: boolean }>((resolve) => {
+    http
+      .get({ host: '127.0.0.1', port }, (res) => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, aborted: !res.complete }));
+        res.on('aborted', () => resolve({ status: res.statusCode ?? 0, aborted: true }));
+      })
+      .on('error', () => resolve({ status: 0, aborted: true }));
+  });
+  srv.close();
+  return { ...r, logs };
+};
+
+test('fetch: an unknown exit, a failure after bytes were sent and a CLI that cannot start are logged with exit and stderr tail', async () => {
+  const unknown = await fetchVia("process.stderr.write('gateway down token=abc123');process.exit(9)");
+  assert.equal(unknown.status, 502);
+  assert.equal(unknown.logs.length, 1);
+  assert.equal(unknown.logs[0]!.f.exit, 9);
+  assert.match(String(unknown.logs[0]!.f.stderr), /gateway down token=\*\*\*/, 'credential-looking text is masked');
+  assert.ok(!JSON.stringify(unknown.logs).includes('/sandbox/out'), 'the path is not logged');
+
+  const cut = await fetchVia("process.stdout.write('QUJD');process.stderr.write('reset');process.exit(3)");
+  assert.equal(cut.aborted, true, 'a truncated file is an aborted response');
+  assert.equal(cut.logs[0]!.f.exit, 3);
+  assert.match(cut.logs[0]!.msg, /after bytes were sent/);
+
+  const refused = await fetchVia('process.exit(3)'); // an expected refusal (not found) is not a failure worth a line
+  assert.equal(refused.status, 404);
+  assert.equal(refused.logs.length, 0);
+
+  const logs: string[] = [];
+  const res = { writeHead() {}, write: () => true, end() {}, on() {}, destroy() {} } as unknown as http.ServerResponse;
+  await assert.rejects(
+    fetchFile({ ...nodeCli(''), command: '/nonexistent/openshell' }, 'sid', '/sandbox/out/a.png', res, (m) =>
+      logs.push(m),
+    ),
+    (e: { status?: number }) => e.status === 502,
+  );
+  assert.match(logs[0]!, /could not start/);
+});
+
+test('send: the push and its note belong to user messages only; an interrupt goes at once and staged files wait', async () => {
+  const tmp = fs.mkdtempSync(path.join(process.env.TEMP ?? '/tmp', 'dar-send-'));
+  const rec = path.join(tmp, 'sent.log');
+  const script = `const fs=require('fs');const a=process.argv.join(' ');
+if(a.includes('#dar:send')){let d='';process.stdin.on('data',c=>d+=c).on('end',()=>fs.appendFileSync(${JSON.stringify(rec)},d))}
+else if(a.includes('#dar:status')){console.log('alive')}else if(a.includes('#dar:watch')){setInterval(()=>{},1000)}`;
+  let pushes = 0;
+  const proc = new SandboxProc({
+    config: nodeCli(script),
+    host: { sessionId: 'abcd1234', pid: 0, startTime: null, owner: null, pipe: 'openshell:x', offset: 0, busy: false },
+    push: async () => {
+      pushes++;
+      return ['a.bin'];
+    },
+  });
+  try {
+    await new Promise((r) => setImmediate(r));
+    proc.write(JSON.stringify({ type: 'control_request', request_id: '1', request: { subtype: 'interrupt' } }) + '\n');
+    proc.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success' } }) + '\n');
+    await proc.drain();
+    assert.equal(pushes, 0, 'control lines do not push');
+    proc.write(JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } }) + '\n');
+    await proc.drain();
+    assert.equal(pushes, 1);
+    const lines = fs.readFileSync(rec, 'utf8').trim().split('\n');
+    assert.equal(lines.length, 3);
+    assert.ok(!lines[0]!.includes('not available') && !lines[1]!.includes('not available'));
+    assert.match(lines[2]!, /Attached files not available .*a\.bin/);
+  } finally {
+    proc.detach();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
