@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildArgs, FILE_HINT, launchEnv } from './claude.ts';
-import { deleteSandbox, reattachSandbox, remotePromptFile, startSandbox } from './sandbox.ts';
+import { deleteSandbox, forBackend, localLaunch, reattachSandbox, remotePromptFile, startSandbox } from './sandbox.ts';
 import { MODEL_RE, type Config } from './config.ts';
 import {
   hostLogPath,
@@ -185,9 +185,10 @@ export class Manager {
     if (config.backend === 'openshell' && config.openshell) {
       const prompt = this.promptText(s);
       this.o.logger.write('info', 'starting claude in a sandbox', { key: s.key, sessionId: s.rec.sessionId, resume });
-      return startSandbox({
-        config: config.openshell,
-        sessionId: s.rec.sessionId,
+      const local = s.rec.backend === 'local' ? config.openshell.local : undefined;
+      if (s.rec.backend === 'local' && !local)
+        throw new RunnerError(400, 'local backend is not configured (openshell.local)'); // a record outlived its config
+      const launch = {
         file: config.claudeCommand,
         args: buildArgs({
           prefix: config.claudeArgsPrefix,
@@ -197,10 +198,18 @@ export class Manager {
           resume,
           promptFile: remotePromptFile(s.rec.sessionId),
         }),
+      };
+      const l = local ? localLaunch(local, launch.file, launch.args) : { ...launch, env: {} };
+      return startSandbox({
+        config: forBackend(config.openshell, s.rec.backend ?? 'claude'),
+        sessionId: s.rec.sessionId,
+        file: l.file,
+        args: l.args,
         cwd: s.rec.cwd,
         env: {
           ...(launchEnv(config, {}, s.key) as Record<string, string>),
           ...(config.openshell.hubUrl ? { HUB_URL: config.openshell.hubUrl } : {}),
+          ...l.env,
         },
         prompt,
         log: this.hostLog(s),
@@ -461,7 +470,15 @@ export class Manager {
     if (typeof body !== 'object' || body === null) throw new RunnerError(400, 'body must be a JSON object');
     const b = body as Record<string, unknown>;
     const existing = this.sessions.get(key);
-    const model = b.model ?? existing?.rec.model ?? this.o.config.model;
+    if (b.backend !== undefined && b.backend !== 'claude' && b.backend !== 'local')
+      throw new RunnerError(400, 'backend must be "claude" or "local"');
+    const backend: 'claude' | 'local' = b.backend ?? existing?.rec.backend ?? 'claude';
+    if (existing && backend !== (existing.rec.backend ?? 'claude'))
+      throw new RunnerError(409, 'backend of a mapped key cannot change (the sandbox is made for one backend)');
+    const local = this.o.config.openshell?.local;
+    if (backend === 'local' && !(this.o.config.backend === 'openshell' && local))
+      throw new RunnerError(400, 'local backend is not configured (openshell.local)');
+    const model = backend === 'local' ? local!.model : (b.model ?? existing?.rec.model ?? this.o.config.model);
     if (typeof model !== 'string' || !MODEL_RE.test(model)) throw new RunnerError(400, 'invalid model');
     if (
       b.appendSystemPrompt !== undefined &&
@@ -498,10 +515,13 @@ export class Manager {
       sessionId = b.sessionId;
       started = true;
     }
+    if (backend === 'local' && b.sessionId !== undefined)
+      throw new RunnerError(400, 'a local session cannot adopt a Claude transcript');
     const rec: SessionRecord = {
       key,
       sessionId,
       model,
+      ...(backend === 'local' ? { backend } : {}),
       cwd,
       appendSystemPrompt: prompt,
       started,
@@ -636,6 +656,7 @@ function isSessionRecord(r: unknown): r is SessionRecord {
   const o = r as Partial<SessionRecord> | null;
   if (!o || !isSessionKey(o.key) || !isSafeName(o.sessionId)) return false;
   if (typeof o.model !== 'string' || !MODEL_RE.test(o.model)) return false;
+  if (o.backend !== undefined && o.backend !== 'claude' && o.backend !== 'local') return false;
   if (typeof o.cwd !== 'string' || (o.appendSystemPrompt !== undefined && typeof o.appendSystemPrompt !== 'string'))
     return false;
   if (!Array.isArray(o.queue) || !o.queue.every((m) => typeof (m as { text?: unknown } | null)?.text === 'string'))
