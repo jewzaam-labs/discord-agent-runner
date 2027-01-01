@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { parseConfig } from '../src/config.ts';
 import { cliReason, sandboxName } from '../src/sandbox.ts';
+import { EXT, OUT_ROOTS, SANDBOX_FILE_HINT, outPath, pushStaged } from '../src/sandbox-files.ts';
 import { newSession, startHarness, waitUntil, type Harness } from '../testkit/harness.ts';
 
 const FAKE_OS = fileURLToPath(new URL('../testkit/fake-openshell.ts', import.meta.url));
@@ -469,8 +470,87 @@ test('in: an upload of any type or size is staged, pushed into /sandbox/in befor
   assert.deepEqual(fs.readdirSync(path.join(h.stateDir, 'in', sid)), [], 'the staged copy is gone once pushed');
 });
 
-test('in: an attachment that is not a path of the upload route is refused', async () => {
+test('in: an attachment in the old form (a runner-side path) is staged; an unusable one is dropped with a note, never a 400', async () => {
   await newSession(h, 'u2');
-  for (const a of ['/etc/passwd', '/sandbox/in/../x', '/sandbox/in/', '/sandbox/in/a/b', 'C:\\x.txt'])
-    assert.equal((await h.api('POST', '/v1/sessions/u2/messages', { text: 'hi', attachments: [a] })).status, 400, a);
+  const sse = await h.sse();
+  const local = path.join(h.root, 'old-hub.txt');
+  fs.writeFileSync(local, 'from an old hub');
+  const bad = [
+    '/etc/passwd',
+    '/sandbox/in/../x',
+    '/sandbox/in/a/b',
+    'C:' + String.fromCharCode(92) + 'x.txt',
+    42,
+    '/nope/missing.txt',
+  ];
+  const m = await h.api('POST', '/v1/sessions/u2/messages', { text: 'remember blue', attachments: [local, ...bad] });
+  assert.equal(m.status, 202);
+  await sse.waitFor((e) => e.key === 'u2' && e.type === 'turn.finished');
+  sse.close();
+  const sid = await sidOf('u2');
+  const inDir = path.join(osState, sandboxName(sid), 'files', 'sandbox', 'in');
+  const [name] = fs.readdirSync(inDir);
+  assert.match(name!, /^[0-9a-f]{8}-old-hub\.txt$/);
+  assert.equal(fs.readFileSync(path.join(inDir, name!), 'utf8'), 'from an old hub');
+  const said = fs.readFileSync(path.join(remoteOf(sid), 'in'), 'utf8');
+  assert.match(said, /Attached files not available: passwd, x, b, x\.txt, \(not a path\), missing\.txt/);
+  assert.ok(said.includes('/sandbox/in/' + name));
+});
+
+test('in: a file that cannot be pushed is dropped and the model told; the message is still delivered and the session lives', async () => {
+  await newSession(h, 'u3');
+  const sse = await h.sse();
+  const up = await rawApi('PUT', '/v1/sessions/u3/upload?name=a.bin', Buffer.from('x'));
+  const p = JSON.parse(up.body.toString()).path as string;
+  process.env.FAKE_OS_PUSH_FAIL = '1';
+  try {
+    await h.api('POST', '/v1/sessions/u3/messages', { text: 'remember blue', attachments: [p] });
+    await sse.waitFor((e) => e.key === 'u3' && e.type === 'turn.finished', 30000);
+  } finally {
+    delete process.env.FAKE_OS_PUSH_FAIL;
+  }
+  const sid = await sidOf('u3');
+  assert.match(fs.readFileSync(path.join(remoteOf(sid), 'in'), 'utf8'), /Attached files not available .*a\.bin/);
+  assert.deepEqual(
+    fs.readdirSync(path.join(h.stateDir, 'in', sid)),
+    [],
+    'the dropped file does not poison later sends',
+  );
+  assert.ok(!sse.events.some((e) => e.key === 'u3' && e.type === 'session.error'));
+  await say('u3', 'what word'); // a later message goes through
+  await waitUntil(() => sse.events.filter((e) => e.key === 'u3' && e.type === 'turn.finished').length === 2);
+  sse.close();
+});
+
+test('the prompt hint lists exactly the allowlist the runner enforces', () => {
+  const listed = /Allowed types: ([a-z0-9 ]+)\./.exec(SANDBOX_FILE_HINT)![1]!.split(' ').sort();
+  assert.deepEqual(listed, [...EXT].map((e) => e.slice(1)).sort());
+  assert.ok(listed.includes('jpeg'));
+  for (const e of EXT) assert.equal(outPath(`${OUT_ROOTS[0]}/x${e}`), `${OUT_ROOTS[0]}/x${e}`);
+});
+
+test('pushStaged: a file that keeps failing is dropped after bounded tries and named; one that works is removed', async () => {
+  const tmp = fs.mkdtempSync(path.join(process.env.TEMP ?? '/tmp', 'dar-push-'));
+  try {
+    const cfg = (code: number) => ({
+      command: process.execPath,
+      argsPrefix: ['-e', `process.stdin.resume();process.stdin.on('end',()=>process.exit(${code}))`],
+      image: 'i',
+      providers: [],
+      createArgs: [],
+    });
+    const dir = path.join(tmp, 'stage');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'aaaaaaaa-a.bin'), 'x');
+    fs.writeFileSync(path.join(dir, '.part-hidden'), 'x'); // a half-written upload is not touched
+    const logs: string[] = [];
+    assert.deepEqual(await pushStaged(cfg(1), 'sid', dir, (m) => logs.push(m), 5, 2), ['aaaaaaaa-a.bin']);
+    assert.equal(logs.length, 1);
+    assert.deepEqual(fs.readdirSync(dir), ['.part-hidden']);
+    fs.writeFileSync(path.join(dir, 'bbbbbbbb-b.bin'), 'x');
+    assert.deepEqual(await pushStaged(cfg(0), 'sid', dir, undefined, 5, 2), []);
+    assert.deepEqual(fs.readdirSync(dir), ['.part-hidden']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
