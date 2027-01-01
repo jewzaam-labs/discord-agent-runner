@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mock, test } from 'node:test';
 import type { Proc } from '../src/host-client.ts';
+import { errorReason } from '../src/log.ts';
 import { Session, type ErrorCode, type SessionDeps, type SessionRecord } from '../src/session.ts';
 
 class FakeProc extends EventEmitter implements Proc {
@@ -860,32 +861,69 @@ test('foreground cap: a foreground Agent counts; 0 disables the cap', () => {
   }
 });
 
-test('an error turn carries a short redacted reason: result first line, else last stderr line, else subtype', () => {
+test('an API Error result is the reason, masked and capped; later lines are dropped', () => {
   const t = setup();
   t.s.deliver('x');
   t.proc().out({
     ...result(),
     subtype: 'error_during_execution',
     is_error: true,
-    result: `API Error: 401 Bearer abc.def-123 sk-ant-AAAA ghp_xyz ${'Z'.repeat(40)} ${'q'.repeat(300)}\nsecond`,
+    result: `API Error: 403 A credential placeholder in the request body cannot be forwarded. ${'q'.repeat(300)}\nsecond`,
   });
-  const fin = t.events.find((e) => e.type === 'turn.finished')!;
-  const reason = String(fin.reason);
-  assert.match(reason, /^API Error: 401 Bearer \*\*\* sk-\*\*\* ghp_\*\*\* \*\*\* \*\*\*$/);
+  const reason = String(t.events.find((e) => e.type === 'turn.finished')!.reason);
+  assert.match(reason, /^API Error: 403 A credential placeholder in the request body cannot be forwarded\. \*\*\*$/);
   assert.ok(reason.length <= 200 && !reason.includes('second'));
   assert.equal(t.logs.find((l) => l.msg === 'turn ended in error')!.reason, reason);
 });
 
-test('an error turn without result text uses the last stderr line, then the subtype', () => {
+test('reason masks every known secret shape', () => {
+  const discord = `${'M'.repeat(24)}.${'a'.repeat(6)}.${'b'.repeat(27)}`;
+  const cases = [
+    discord,
+    'api_key=hunter2',
+    'token: hunter2',
+    'password=hunter2',
+    'https://user:hunter2@example.com/x',
+    'Bearer hunter2.abc',
+    'Basic aHVudGVyMg==',
+    'sk-ant-hunter2',
+    'ghp_hunter2',
+    'github_pat_hunter2',
+    'xoxb-hunter2',
+    'AKIAABCDEFGHIJKLMNOP',
+    '0123456789abcdef0123456789abcdef',
+  ];
+  for (const c of cases) {
+    const r = errorReason(`API Error: 500 x ${c} y`);
+    assert.ok(!/hunter2|MMMM|aHVu|AKIA|0123456789abcdef/.test(r), `${c} -> ${r}`);
+    assert.match(r, /^API Error: 500 x /);
+  }
+});
+
+test('free text is not a reason: only the subtype class reaches the event, the text stays in the host log', () => {
   const t = setup();
   t.s.deliver('x');
-  t.proc().emit('err', 'first\nllama-server: connection refused\n');
+  t.proc().out({ ...result(), subtype: 'error_max_turns', is_error: true, result: 'please use hunter2 for the build' });
+  const fin = t.events.find((e) => e.type === 'turn.finished')!;
+  assert.equal(fin.reason, 'error_max_turns');
+  assert.ok(!JSON.stringify([fin, t.logs.find((l) => l.msg === 'turn ended in error')!.reason]).includes('hunter2'));
+  assert.deepEqual(t.notes.at(-1), { label: 'turn error', detail: 'please use hunter2 for the build' });
+});
+
+test('with no result text: a network error code from stderr, else the subtype, else "error"', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().emit('err', 'first\nllama-server: connect ECONNREFUSED 10.0.0.1:8080 token=hunter2\n');
   t.proc().out({ ...result(), subtype: 'error_max_turns', is_error: true, result: '' });
-  assert.equal(t.events.find((e) => e.type === 'turn.finished')!.reason, 'llama-server: connection refused');
+  assert.equal(t.events.find((e) => e.type === 'turn.finished')!.reason, 'ECONNREFUSED');
   const u = setup();
   u.s.deliver('x');
   u.proc().out({ ...result(), subtype: 'error_max_turns', is_error: true, result: '' });
   assert.equal(u.events.find((e) => e.type === 'turn.finished')!.reason, 'error_max_turns');
+  const v = setup();
+  v.s.deliver('x');
+  v.proc().out({ ...result(), subtype: 'weird subtype hunter2', is_error: true, result: '' });
+  assert.equal(v.events.find((e) => e.type === 'turn.finished')!.reason, 'error');
 });
 
 test('a successful turn carries no reason', () => {
