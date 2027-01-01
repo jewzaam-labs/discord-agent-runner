@@ -14,7 +14,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import type { OpenShellConfig } from './config.ts';
 import { RunnerError } from './paths.ts';
-import { FETCH, cliEnv, execArgs, sandboxName, sh } from './sandbox.ts';
+import { FETCH, cliEnv, cliReason, execArgs, sandboxName, sh } from './sandbox.ts';
 
 export const SANDBOX_OUT = '/sandbox/out';
 export const SANDBOX_IN = '/sandbox/in';
@@ -84,7 +84,13 @@ const FETCH_REFUSED: Record<number, [number, string]> = {
 };
 
 /** Streams the decoded bytes of a sandbox file to `res`; rejects with a RunnerError before the first byte when the file is refused. */
-export function fetchFile(c: OpenShellConfig, sessionId: string, p: string, res: http.ServerResponse): Promise<void> {
+export function fetchFile(
+  c: OpenShellConfig,
+  sessionId: string,
+  p: string,
+  res: http.ServerResponse,
+  log?: (msg: string, fields: Record<string, unknown>) => void,
+): Promise<void> {
   let safe: string;
   try {
     safe = outPath(p);
@@ -96,12 +102,16 @@ export function fetchFile(c: OpenShellConfig, sessionId: string, p: string, res:
       c.command,
       [...c.argsPrefix, ...execArgs(sandboxName(sessionId), [], sh(FETCH, safe, ...OUT_ROOTS))],
       {
-        stdio: ['ignore', 'pipe', 'ignore'],
+        stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         env: cliEnv(c),
       },
     );
     const timer = setTimeout(() => child.kill(), FETCH_MS);
+    let err = '';
+    child.stderr.setEncoding('utf8').on('data', (d: string) => (err = (err + d).slice(-2000)));
+    // never the file's contents or its path: the exit code and the CLI's own stderr tail
+    const fail = (why: string, code: number | null) => log?.(why, { exit: code, stderr: cliReason(err) });
     let started = false;
     let rem = '';
     const out = (b: Buffer) => {
@@ -121,8 +131,9 @@ export function fetchFile(c: OpenShellConfig, sessionId: string, p: string, res:
       if (n) out(Buffer.from(t.slice(0, n), 'base64'));
     });
     res.on('close', () => child.kill());
-    child.on('error', () => {
+    child.on('error', (e) => {
       clearTimeout(timer);
+      fail('sandbox file fetch could not start: ' + e.message, null);
       reject(new RunnerError(502, 'the sandbox could not be read'));
     });
     child.on('close', (code) => {
@@ -132,10 +143,12 @@ export function fetchFile(c: OpenShellConfig, sessionId: string, p: string, res:
         return resolve();
       }
       if (started) {
+        fail('sandbox file fetch ended abnormally after bytes were sent', code);
         res.destroy(); // truncated: the client sees an aborted response, never a short file that looks complete
         return resolve();
       }
       const r = FETCH_REFUSED[code ?? -1];
+      if (!r) fail('sandbox file fetch failed with an unknown exit', code);
       reject(r ? new RunnerError(r[0], r[1]) : new RunnerError(502, 'the sandbox could not be read'));
     });
   });
@@ -184,13 +197,17 @@ export async function pushStaged(
   const unavailable: string[] = [];
   for (const n of names) {
     const f = path.join(dir, n);
-    let code: number | null = -1;
-    for (let i = 0; i < tries && code !== 0; i++) {
-      if (i) await new Promise((r) => setTimeout(r, retryMs));
-      code = await pushOne(c, sessionId, n, f);
+    let r: { code: number | null; err: string } = { code: -1, err: '' };
+    for (let i = 0; i < tries && r.code !== 0; i++) {
+      if (i) await new Promise((x) => setTimeout(x, retryMs));
+      r = await pushOne(c, sessionId, n, f);
     }
-    if (code !== 0) {
-      log?.('a staged file could not be pushed into the sandbox and is dropped', { file: n, exit: code });
+    if (r.code !== 0) {
+      log?.('a staged file could not be pushed into the sandbox and is dropped', {
+        file: n,
+        exit: r.code,
+        stderr: cliReason(r.err),
+      });
       unavailable.push(n);
     }
     fs.rmSync(f, { force: true });
@@ -198,7 +215,12 @@ export async function pushStaged(
   return unavailable;
 }
 
-function pushOne(c: OpenShellConfig, sessionId: string, n: string, f: string): Promise<number | null> {
+function pushOne(
+  c: OpenShellConfig,
+  sessionId: string,
+  n: string,
+  f: string,
+): Promise<{ code: number | null; err: string }> {
   return new Promise((resolve) => {
     const child = spawn(
       c.command,
@@ -210,13 +232,15 @@ function pushOne(c: OpenShellConfig, sessionId: string, n: string, f: string): P
           ['sh', '-c', 'mkdir -p /sandbox/in && cat > "$1"', 'sh', `${SANDBOX_IN}/${n}`],
         ),
       ],
-      { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, env: cliEnv(c) },
+      { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true, env: cliEnv(c) },
     );
     const timer = setTimeout(() => child.kill(), PUSH_MS);
-    child.on('error', () => resolve(-1));
+    let err = '';
+    child.stderr.setEncoding('utf8').on('data', (d: string) => (err = (err + d).slice(-2000)));
+    child.on('error', (e) => resolve({ code: -1, err: e.message }));
     child.on('close', (x) => {
       clearTimeout(timer);
-      resolve(x);
+      resolve({ code: x, err });
     });
     child.stdin.on('error', () => {});
     fs.createReadStream(f)
