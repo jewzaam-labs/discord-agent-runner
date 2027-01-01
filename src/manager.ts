@@ -3,7 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildArgs, FILE_HINT, launchEnv } from './claude.ts';
-import { deleteSandbox, forBackend, localLaunch, reattachSandbox, remotePromptFile, startSandbox } from './sandbox.ts';
+import {
+  deleteSandbox,
+  localLaunch,
+  sandboxConfig,
+  reattachSandbox,
+  remotePromptFile,
+  startSandbox,
+} from './sandbox.ts';
 import { MODEL_RE, type Config } from './config.ts';
 import {
   hostLogPath,
@@ -187,7 +194,7 @@ export class Manager {
       this.o.logger.write('info', 'starting claude in a sandbox', { key: s.key, sessionId: s.rec.sessionId, resume });
       const local = s.rec.backend === 'local' ? config.openshell.local : undefined;
       if (s.rec.backend === 'local' && !local)
-        throw new RunnerError(400, 'local backend is not configured (openshell.local)'); // a record outlived its config
+        throw new RunnerError(400, 'the local model is not configured (openshell.local)'); // a record outlived its config
       const launch = {
         file: config.claudeCommand,
         args: buildArgs({
@@ -201,7 +208,7 @@ export class Manager {
       };
       const l = local ? localLaunch(local, launch.file, launch.args) : { ...launch, env: {} };
       return startSandbox({
-        config: forBackend(config.openshell, s.rec.backend ?? 'claude'),
+        config: sandboxConfig(config.openshell),
         sessionId: s.rec.sessionId,
         file: l.file,
         args: l.args,
@@ -472,13 +479,27 @@ export class Manager {
     const existing = this.sessions.get(key);
     if (b.backend !== undefined && b.backend !== 'claude' && b.backend !== 'local')
       throw new RunnerError(400, 'backend must be "claude" or "local"');
-    const backend: 'claude' | 'local' = b.backend ?? existing?.rec.backend ?? 'claude';
-    if (existing && backend !== (existing.rec.backend ?? 'claude'))
-      throw new RunnerError(409, 'backend of a mapped key cannot change (the sandbox is made for one backend)');
+    const was: 'claude' | 'local' = existing?.rec.backend ?? 'claude';
+    const backend: 'claude' | 'local' = b.backend ?? was;
     const local = this.o.config.openshell?.local;
     if (backend === 'local' && !(this.o.config.backend === 'openshell' && local))
-      throw new RunnerError(400, 'local backend is not configured (openshell.local)');
-    const model = backend === 'local' ? local!.model : (b.model ?? existing?.rec.model ?? this.o.config.model);
+      throw new RunnerError(400, 'the local model is not configured (openshell.local)');
+    if (existing && backend !== was) {
+      // A live swap: only between turns, and never into a window the transcript does not fit (claude resumes the same conversation).
+      if (existing.state !== 'stopped') throw new RunnerError(409, 'a turn is running: try again when it finishes');
+      const limit = local ? Math.floor((local.contextTokens * local.autoCompactPct) / 100) : 0;
+      const tokens = existing.rec.contextTokens;
+      if (backend === 'local' && tokens !== undefined && tokens > limit)
+        throw new RunnerError(
+          409,
+          `the conversation is ${tokens} tokens, over the local model's limit of ${limit}: compact first`,
+        );
+    }
+    // back to Claude: the local model id is not a Claude model, so the caller's model (or the default) is used
+    const model =
+      backend === 'local'
+        ? local!.model
+        : (b.model ?? (was === 'local' ? undefined : existing?.rec.model) ?? this.o.config.model);
     if (typeof model !== 'string' || !MODEL_RE.test(model)) throw new RunnerError(400, 'invalid model');
     if (
       b.appendSystemPrompt !== undefined &&
@@ -492,8 +513,10 @@ export class Manager {
     if (existing) {
       if (b.sessionId !== undefined && b.sessionId !== existing.rec.sessionId)
         throw new RunnerError(409, 'sessionId of a mapped key cannot change');
-      const changed = existing.rec.model !== model || existing.rec.cwd !== cwd;
+      const changed = existing.rec.model !== model || existing.rec.cwd !== cwd || backend !== was;
       Object.assign(existing.rec, { model, cwd, appendSystemPrompt: prompt });
+      if (backend === 'local') existing.rec.backend = 'local';
+      else delete existing.rec.backend;
       if (changed) {
         existing.restart();
         if (existing.rec.queue.length && !existing.live && !this.waiting.includes(key)) this.waiting.unshift(key);

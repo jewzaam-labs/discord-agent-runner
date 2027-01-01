@@ -11,6 +11,7 @@ import {
   answerResponse,
   denyResponse,
   contextPercent,
+  usageTokens,
   extractFiles,
   interruptRequest,
   parseLine,
@@ -60,6 +61,8 @@ export interface SessionRecord {
   lastUserMessageAt: string | null;
   lastActivityAt: string | null;
   contextPercent: number | null;
+  /** Input tokens of the last turn's last API call: what a swap to a smaller window checks. Absent until a turn has finished. */
+  contextTokens?: number;
   queue: QueuedMessage[];
   host: HostRecord | null;
   /** Cumulative cost of the current claude process, so a reattach does not report it as one turn. */
@@ -553,7 +556,10 @@ export class Session {
     const name = this.lastModel && mus[this.lastModel] ? this.lastModel : Object.keys(mus)[0];
     // Interrupt results carry zeroed usage: keep the old value.
     const pct = contextPercent(this.lastUsage ?? e.usage, name ? mus[name]?.contextWindow : undefined);
-    if (pct !== null) this.rec.contextPercent = pct;
+    if (pct !== null) {
+      this.rec.contextPercent = pct;
+      this.rec.contextTokens = usageTokens(this.lastUsage ?? e.usage);
+    }
     this.lastUsage = this.lastModel = null;
     const total = typeof e.total_cost_usd === 'number' ? e.total_cost_usd : 0; // cumulative per process
     const costUsd = Math.max(0, total - this.procCost);

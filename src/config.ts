@@ -14,11 +14,11 @@ export interface LocalModelConfig {
   baseUrl: string;
   /** Model id the server knows (a llama-server preset); also the --model of the session. */
   model: string;
-  /** Gateway providers attached to a local session's sandbox (replaces `providers`: no Anthropic token). One of them holds the server key. */
+  /** Gateway providers attached to every sandbox IN ADDITION to `providers` (so a session can swap backend live). One of them holds the server key. */
   providers: string[];
   /** Env var the key provider exposes as a placeholder in the sandbox; the launch wrapper copies it to ANTHROPIC_AUTH_TOKEN. */
   keyEnv: string;
-  /** Sandbox policy for local sessions (must allow the server); defaults to `openshell.policy`. */
+  /** Sandbox policy of every sandbox when `local` is set: must allow Anthropic and the server; defaults to `openshell.policy`. */
   policy?: string;
   /** The server's real context window (CLAUDE_CODE_MAX_CONTEXT_TOKENS): Claude Code assumes 1M for a model id it does not know. */
   contextTokens: number;
