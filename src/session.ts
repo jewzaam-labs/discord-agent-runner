@@ -1,5 +1,5 @@
 // One Claude Code session: the running/pending/stopped state machine over a Proc (a session host connection).
-import { resultSummary, stderrSummary } from './log.ts';
+import { errorReason, resultSummary, stderrSummary } from './log.ts';
 import { randomUUID } from 'node:crypto';
 import {
   DLL_INIT,
@@ -433,7 +433,8 @@ export class Session {
       if (!this.launch(flag)) {
         // launch() reported spawn_failed; keep the messages for the next start and close the turn
         this.rec.queue.unshift(...msgs.map((text) => ({ text, redeliver: true as const }))); // already accepted once
-        this.deps.emit(this.key, 'turn.finished', { result: 'error' });
+        const reason = errorReason(this.stderr, true);
+        this.deps.emit(this.key, 'turn.finished', { result: 'error', ...(reason && { reason }) });
         this.teardown(false);
         this.touch();
         this.deps.settled();
@@ -540,11 +541,13 @@ export class Session {
     this.reportUnparsed();
     const interrupted = this.interrupting && e.subtype === 'error_during_execution';
     const isError = !interrupted && (!!e.is_error || e.subtype !== 'success');
+    let reason = '';
     if (isError) {
       const detail = typeof e.result === 'string' ? e.result : '';
+      reason = errorReason(detail) || errorReason(this.stderr, true) || errorReason(String(e.subtype ?? ''));
       this.log(
         'turn ended in error',
-        { subtype: e.subtype, is_error: !!e.is_error, ...(detail && resultSummary(detail)) },
+        { subtype: e.subtype, is_error: !!e.is_error, ...(detail && resultSummary(detail)), reason },
         'warn',
       );
       if (detail) this.deps.hostNote(this, 'turn error', detail);
@@ -597,6 +600,7 @@ export class Session {
     }
     this.deps.emit(this.key, 'turn.finished', {
       result: interrupted ? 'interrupted' : isError ? 'error' : 'success',
+      ...(reason && { reason }),
       costUsd,
       ...(this.rec.contextPercent !== null ? { contextPercent: this.rec.contextPercent } : {}),
     });

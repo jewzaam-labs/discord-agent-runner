@@ -25,6 +25,20 @@ export function resultSummary(text: string): { resultFirst: string; resultBytes:
   return { resultFirst: stderrFirst, resultBytes: stderrBytes };
 }
 
+/** One short line for the hub and runner.log (first line of a result, last line of stderr): credential-looking values masked, at most 200 chars. Pass an error text or stderr, never prompt content. */
+export function errorReason(text: string, last = false): string {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return ((last ? lines.at(-1) : lines[0]) ?? '')
+    .replace(/(sk-|ghp_|gho_|ghs_|github_pat_)[\w-]+/g, '$1***')
+    .replace(/\b(bearer|basic)\s+[\w.~+/=-]+/gi, '$1 ***')
+    .replace(/[A-Za-z0-9_-]{32,}/g, '***')
+    .replace(/\s+/g, ' ')
+    .slice(0, 200);
+}
+
 const KEEP = 5;
 const TAIL_BYTES = 64 * 1024;
 

@@ -859,3 +859,38 @@ test('foreground cap: a foreground Agent counts; 0 disables the cap', () => {
     mock.timers.reset();
   }
 });
+
+test('an error turn carries a short redacted reason: result first line, else last stderr line, else subtype', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().out({
+    ...result(),
+    subtype: 'error_during_execution',
+    is_error: true,
+    result: `API Error: 401 Bearer abc.def-123 sk-ant-AAAA ghp_xyz ${'Z'.repeat(40)} ${'q'.repeat(300)}\nsecond`,
+  });
+  const fin = t.events.find((e) => e.type === 'turn.finished')!;
+  const reason = String(fin.reason);
+  assert.match(reason, /^API Error: 401 Bearer \*\*\* sk-\*\*\* ghp_\*\*\* \*\*\* \*\*\*$/);
+  assert.ok(reason.length <= 200 && !reason.includes('second'));
+  assert.equal(t.logs.find((l) => l.msg === 'turn ended in error')!.reason, reason);
+});
+
+test('an error turn without result text uses the last stderr line, then the subtype', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().emit('err', 'first\nllama-server: connection refused\n');
+  t.proc().out({ ...result(), subtype: 'error_max_turns', is_error: true, result: '' });
+  assert.equal(t.events.find((e) => e.type === 'turn.finished')!.reason, 'llama-server: connection refused');
+  const u = setup();
+  u.s.deliver('x');
+  u.proc().out({ ...result(), subtype: 'error_max_turns', is_error: true, result: '' });
+  assert.equal(u.events.find((e) => e.type === 'turn.finished')!.reason, 'error_max_turns');
+});
+
+test('a successful turn carries no reason', () => {
+  const t = setup();
+  t.s.deliver('x');
+  t.proc().out(result());
+  assert.ok(!('reason' in t.events.find((e) => e.type === 'turn.finished')!));
+});
