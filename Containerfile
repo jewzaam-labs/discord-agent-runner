@@ -17,11 +17,24 @@ ARG ANSIBLE_CORE_VERSION=2.19.15
 ARG ANSIBLE_LINT_VERSION=26.11.1
 ARG YAMLLINT_VERSION=1.38.0
 
+# Claude Code plugins and skills baked into the image (sessions have no network path to GitHub for `claude`, and a sandbox cannot install them at run time). Pinned by commit; bump together with a
+# look at the diff. The plugins are the tags v5.4.0 (ponytail) and v5.1.0 (caveman); the skills are the default-branch heads of jewzaam-labs/claude-skill-* checked 2027-01-02.
+# Left out on purpose: voice (microphone), standards (audits ~/source/standards, which a sandbox does not have), summarize-transcript, c4-reverse-engineer (no session use yet).
+ARG PONYTAIL_SHA=4b36f09c2754e7663f93afe1ee8b79b684e59356
+ARG CAVEMAN_SHA=35c0b3066f039a5e49f07faec2585270da15e37f
+ARG SKILL_COMMIT_SHA=e9b900624c0d94fd79708b9c3773ea09672b09e4
+ARG SKILL_DUMP_SHA=3edfd4b8e3da1c23a74239ede292cc98a90a9516
+ARG SKILL_FIX_SHA=0c2a73ebefa848eeee2e0a18a447161e44aef820
+ARG SKILL_REVIEW_SHA=0c62ddf312bcdd3163dec278f2daec4e5156388e
+ARG SKILL_WHY_SHA=ac9c5cb510087f13f9693cff883822f46f4bac46
+ARG SKILL_VALIDATE_DOCS_SHA=33fd2ecb2221f9287fa8ea0275353043a0da69d8
+ARG SKILL_CITED_RESEARCH_SHA=abbd0f7e54ab250868d535c674866be72069d3f5
+
 # node 26 bookworm-slim, index digest checked 2026-12-29 (same base as the hub image; a FROM line takes no trailing comment)
 FROM docker.io/library/node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS fetch
 ARG OPENSHELL_VERSION
 ARG OPENSHELL_SHA256
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/*
 # The download is checked against the pinned sha256 before anything is unpacked; no curl | sh.
 RUN curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/openshell.tgz \
@@ -36,6 +49,31 @@ RUN curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/pwsh.tgz \
     && echo "${PWSH_SHA256}  /tmp/pwsh.tgz" | sha256sum -c - \
     && mkdir -p /opt/microsoft/powershell/7 && tar -xzf /tmp/pwsh.tgz -C /opt/microsoft/powershell/7 \
     && chmod 0755 /opt/microsoft/powershell/7/pwsh
+
+# Plugins and skills: a shallow fetch of one pinned commit each (git rejects a SHA the server does not advertise, and the checkout is compared with the pin), .git removed.
+ARG PONYTAIL_SHA
+ARG CAVEMAN_SHA
+ARG SKILL_COMMIT_SHA
+ARG SKILL_DUMP_SHA
+ARG SKILL_FIX_SHA
+ARG SKILL_REVIEW_SHA
+ARG SKILL_WHY_SHA
+ARG SKILL_VALIDATE_DOCS_SHA
+ARG SKILL_CITED_RESEARCH_SHA
+RUN set -eu; \
+    grab() { git init -q "$3" && git -C "$3" fetch -q --depth 1 "https://github.com/$1.git" "$2" && git -C "$3" checkout -q FETCH_HEAD \
+      && [ "$(git -C "$3" rev-parse HEAD)" = "$2" ] && rm -rf "$3/.git"; }; \
+    grab DietrichGebert/ponytail "${PONYTAIL_SHA}" /opt/claude-plugins/ponytail; \
+    grab JuliusBrussee/caveman "${CAVEMAN_SHA}" /opt/claude-plugins/caveman; \
+    grab jewzaam-labs/claude-skill-commit "${SKILL_COMMIT_SHA}" /opt/claude-skills/commit; \
+    grab jewzaam-labs/claude-skill-dump "${SKILL_DUMP_SHA}" /opt/claude-skills/dump; \
+    grab jewzaam-labs/claude-skill-fix "${SKILL_FIX_SHA}" /opt/claude-skills/fix; \
+    grab jewzaam-labs/claude-skill-review "${SKILL_REVIEW_SHA}" /opt/claude-skills/review; \
+    grab jewzaam-labs/claude-skill-why "${SKILL_WHY_SHA}" /opt/claude-skills/why; \
+    grab jewzaam-labs/claude-skill-validate-docs "${SKILL_VALIDATE_DOCS_SHA}" /opt/claude-skills/validate-docs; \
+    grab jewzaam-labs/claude-skill-cited-research "${SKILL_CITED_RESEARCH_SHA}" /opt/claude-skills/cited-research; \
+    for s in /opt/claude-skills/*; do test -f "$s/SKILL.md"; done; \
+    test -f /opt/claude-plugins/ponytail/.claude-plugin/marketplace.json; test -f /opt/claude-plugins/caveman/.claude-plugin/marketplace.json
 
 # The hub scripts (pr-create, thread-send, todo, schedule ...) that sessions call: copied from the hub image, which carries them in /app/scripts. They are plain Node ESM files
 # with no dependencies. UPDATE the digest to a hub image built from a commit that has scripts/hub-client.mjs (jewzaam-labs/discord-agent-hub#198); an older one still works
@@ -88,8 +126,17 @@ ENV HUB_SCRIPTS=/opt/hub-tools
 RUN useradd -m -u 10001 -s /bin/bash -d /sandbox sandbox
 ENV HOME=/sandbox XDG_CONFIG_HOME=/sandbox/.config XDG_STATE_HOME=/sandbox/.local/state \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1
+# Skills live where the rules point (`~/.claude/skills/<name>/...`, HOME=/sandbox). The skills are read and run in place, so they are owned by the session user.
+COPY --from=fetch --chown=10001:10001 /opt/claude-skills/ /sandbox/.claude/skills/
+# Plugins are read in place from /opt/claude-plugins (root-owned, read-only for the session): a local `directory` marketplace each, installed and enabled at user scope at build time, no network.
+# This writes /sandbox/.claude/settings.json (enabledPlugins, extraKnownMarketplaces) and /sandbox/.claude/plugins. ponytail and caveman both activate from their SessionStart hooks (node is on PATH).
+COPY --from=fetch /opt/claude-plugins/ /opt/claude-plugins/
 USER sandbox
 WORKDIR /sandbox
+RUN claude plugin marketplace add /opt/claude-plugins/ponytail && claude plugin install ponytail@ponytail \
+    && claude plugin marketplace add /opt/claude-plugins/caveman && claude plugin install caveman@caveman \
+    && claude plugin list | grep -E 'ponytail@ponytail|caveman@caveman' \
+    && test -f /sandbox/.claude/skills/commit/SKILL.md
 
 # Runner role: the config folder (config.json, token) and the OpenShell gateway registration are prepared by the pod (init container), see setup-k3s.
 # Sandbox role: the sandbox's own command replaces this.
